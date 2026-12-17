@@ -1,0 +1,2 @@
+huawei-solar==2.5.0
+pymodbus==3.11.4
