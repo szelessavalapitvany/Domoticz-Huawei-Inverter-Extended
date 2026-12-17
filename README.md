@@ -6,7 +6,7 @@
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-supported-blue)
 ![Python](https://img.shields.io/badge/Python-3-green)
 ![Communication](https://img.shields.io/badge/Communication-Modbus_TCP-orange)
-![Languages](https://img.shields.io/badge/Languages-12-green)
+![Languages](https://img.shields.io/badge/Languages-17-green)
 ![Cloud](https://img.shields.io/badge/Cloud-not_required-brightgreen)
 
 <a id="english"></a>
@@ -56,7 +56,7 @@ In addition to inverter monitoring, the plugin supports external P1 smart meters
 - Self-sufficiency ratio
 - Automatic creation of 43 Domoticz devices
 - Improved handling of unsupported measurement points
-- Multilingual support with 12 languages
+- Multilingual support with 17 languages
 - Configurable data refresh interval
 
 ### Operation without a Huawei Smart Power Sensor
