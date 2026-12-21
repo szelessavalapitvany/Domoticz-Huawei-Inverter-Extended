@@ -3,19 +3,19 @@ Huawei Inverter Extended python plugin for Domoticz
 Original author: JWGracht
 Upstream development: csutihu (V3.2)
 Extended by: szelessav
-Version: 1.1.1 (2026-12-16)
+Version: 1.2.0 (2026-12-21)
 Sources: https://github.com/JWGracht/Domoticz-Huawei-Inverter
 https://github.com/csutihu/Domoticz-plugin-for-Huawei-SUN2000-Inverter
 """
 """
-<plugin key="Huawei_inverter_extended" name="Huawei Inverter Extended (modbus TCP/IP)" author="JWGracht, csutihu, Szelessav" version="1.1.1" wikilink="" externallink="https://github.com/szelessavalapitvany/Domoticz-Huawei-Inverter-Extended">
+<plugin key="Huawei_inverter_extended" name="Huawei Inverter Extended (modbus TCP/IP)" author="JWGracht, csutihu, Szelessav" version="1.2.0" wikilink="" externallink="https://github.com/szelessavalapitvany/Domoticz-Huawei-Inverter-Extended">
 	<description>
-		<h2>Huawei Inverter Extended</h2><br/>
+		<h2>Huawei Inverter Extended Version: 1.2.0 (2026-12-21)</h2><br/>
 		Monitoring Huawei SUN2000 inverters using local Modbus TCP without cloud services.<br/>
 		Huawei SUN2000 inverterek monitorozása helyi Modbus TCP használatával, felhőszolgáltatás nélkül.
 		<br/><br/>
-		Huawei Smart Power Sensor, optional P1 smart meter and additional inverters for energy balance calculations.<br/>
-		Huawei Smart Power Sensor, opcionális P1 okosmérő és további inverterek az energiaegyenleg számításához.
+		Optional external Domoticz P1 smart meter and additional inverters for energy balance calculations.<br/>
+		Opcionális külső Domoticz P1 okosmérő és további inverterek az energiaegyenleg számításához.
 		<br/><br/>
 		<h3>Setup and configuration / Beállítás és konfigurálás</h3>
 		Enable Modbus TCP, enter the inverter IP address and configure optional P1 meter and additional inverter IDX values separated by commas.<br/>
@@ -54,9 +54,7 @@ https://github.com/csutihu/Domoticz-plugin-for-Huawei-SUN2000-Inverter
 	</params>
 </plugin>
 """
-# Original author: JWGracht; upstream modifications: csutihu (V3.2).
-# Extended for local testing by Szelessav, version 1.0.0.
-# Upstream license and attribution must be retained for redistribution.
+
 import Domoticz
 import asyncio
 import traceback
@@ -65,13 +63,12 @@ import math
 import base64
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from urllib import request, parse
 from importlib.metadata import version, PackageNotFoundError
 from huawei_solar import AsyncHuaweiSolar
 from huawei_solar.bridge import _create as _create_bridge_from_client
-from huawei_solar import register_names as rn, register_values as rv
-
+from huawei_solar import register_names as rn
 
 class deviceparam:
 
@@ -316,7 +313,7 @@ class BasePlugin:
 
 
 	def _run_async_task(self, coro, description="async operation", timeout=40, log_errors=True):
-		description_hu = {"async operation": "Aszinkron művelet", "Data polling": "Adatlekérdezés", "Inverter identification": "Inverter azonosítása", "Inverter connection": "Inverterkapcsolat", "Connection close": "Kapcsolat lezárása", "Huawei meter polling": "Huawei mérő lekérdezése"}.get(description, description)
+		description_hu = {"async operation": "Aszinkron művelet", "Data polling": "Adatlekérdezés", "Inverter identification": "Inverter azonosítása", "Inverter connection": "Inverterkapcsolat", "Connection close": "Kapcsolat lezárása"}.get(description, description)
 		"""Execute one Modbus operation with an upper bound on blocking time."""
 		if self.async_loop is None or self.async_loop.is_closed():
 			raise RuntimeError(bilingual('Huawei asyncio event loop is unavailable', 'A Huawei asyncio eseményhurok nem érhető el'))
@@ -379,7 +376,7 @@ class BasePlugin:
 			Domoticz.Status("Huawei Inverter Extended started | Huawei Inverter Extended elindult")
 		except Exception:
 			self.statussupported = False
-		Domoticz.Log(bilingual("Huawei Inverter Extended 1.1.1 started", "Huawei Inverter Extended 1.1.1 elindult"))
+		Domoticz.Log(bilingual("Huawei Inverter Extended started", "Huawei Inverter Extended elindult"))
 		# Parse unique external devices regardless of their order | Külső eszközök egyedi IDX-listája, sorrendtől függetlenül
 		self.external_idxs = []
 		for entry in Parameters.get("Mode3", "").split(","):
@@ -399,10 +396,6 @@ class BasePlugin:
 		self.battery_checked = False
 		self.period_counter = 0
 		self.inverter_info_ready = False
-		self.native_meter_available = None
-		self.native_meter_seen = False
-		self.native_meter_last = None
-		self.native_meter_base = None
 		self.inverter_data = {}
 		self.meter_data = {}
 		self.ready = False
@@ -561,10 +554,24 @@ class BasePlugin:
 			except Exception as exc:
 				self.external_meter_error = True
 				Domoticz.Error(bilingual("External IDX read failed: ", "Külső IDX lekérdezési hiba: ") + str(idx) + ": " + str(exc))
+
+		# External communication error | Külső kommunikációs hiba
 		if self.external_idxs and not self.p1_idx and self.external_meter_error:
+			self._mark_timeout(range(28, 41), True)
 			self.UpdateDevice(41, 0, bilingual("External meter/inverter unavailable", "Külső mérő/inverter nem elérhető"))
+
+		# No P1 meter configured | Nincs P1 mérő beállítva
+		elif not self.p1_idx:
+			for unit in (28, 29):
+				if unit in Devices:
+					self.UpdateDevice(unit, 0, "0;" + str(Devices[unit].sValue).split(";")[-1])
+			for unit in range(30, 41):
+				self.UpdateDevice(unit, 0, "0")
+			self.UpdateDevice(41, 0, bilingual("P1 meter not configured", "P1 mérő nincs beállítva"))
+
 		if self.loglevel == "Verbose":
 			self.WriteLog(bilingual("Additional inverter power (W): ", "További inverterek teljesítménye (W): ") + str(self.extra_inverters), "Verbose")
+
 
 	def updateMeter(self, ip, ep, ti, te, di=None, de=None):
 		# Power in W, cumulative and daily energy in kWh | Teljesítmény W-ban, energia kWh-ban
@@ -579,75 +586,6 @@ class BasePlugin:
 			self.UpdateDevice(30, 0, round(di, 3))
 			self.UpdateDevice(31, 0, round(de, 3))
 			self.UpdateDevice(40, 0, round(de - di, 3))
-
-	def nativeDailyEnergy(self, ti, te):
-		# Do not invent midnight counters | Ne becsüljünk éjféli mérőállást előzmény nélkül
-		now = datetime.now()
-		previous = self.native_meter_last
-		base = self.native_meter_base
-		if previous:
-			stamp, old_i, old_e = previous
-			if now < stamp or ti < old_i or te < old_e:
-				base = None
-			elif now.date() != stamp.date():
-				# First reading after midnight is an approximate baseline only if polling was continuous.
-				# Az éjfél utáni első minta csak folyamatos mérés esetén közelítő referencia.
-				midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-				limit = timedelta(seconds=self.data_refresh_interval + 90)
-				base = (now.date(), ti, te) if stamp <= midnight <= now and now - stamp <= limit else None
-		self.native_meter_last = (now, ti, te)
-		self.native_meter_base = base
-		if base and base[0] == now.date():
-			return ti - base[1], te - base[2]
-		return None, None
-
-	async def _poll_huawei_meter(self):
-		# Read separately from inverter measurements | Az inverter méréseitől külön olvassuk
-		client = self.bridge.client
-		status = await client.get(rn.METER_STATUS, self.slave_id)
-		if status.value != rv.MeterStatus.NORMAL:
-			return None
-		power = await client.get(rn.POWER_METER_ACTIVE_POWER, self.slave_id)
-		imported = await client.get(rn.GRID_ACCUMULATED_ENERGY, self.slave_id)
-		exported = await client.get(rn.GRID_EXPORTED_ENERGY, self.slave_id)
-		return power.value, imported.value, exported.value
-
-	def readHuaweiMeter(self):
-		try:
-			data = self._run_async_task(self._poll_huawei_meter(), "Huawei meter polling", timeout=12, log_errors=False)
-			if data is None:
-				self.huaweiMeterUnavailable()
-				return
-			power, ti, te = data
-			power = float(power)
-			if not math.isfinite(power):
-				raise ValueError(bilingual("Invalid meter power", "Érvénytelen mérőteljesítmény"))
-			ti, te = self._number(ti), self._number(te)
-			# Huawei: positive export, negative import | Huawei: pozitív visszatáplálás, negatív vételezés
-			di, de = self.nativeDailyEnergy(ti, te)
-			self.updateMeter(max(0, -power), max(0, power), ti, te, di, de)
-			if self.native_meter_available is not True:
-				Domoticz.Log(bilingual("Huawei energy meter available", "A Huawei fogyasztásmérő elérhető"))
-			self.native_meter_available = True
-			self.native_meter_seen = True
-			if di is None:
-				self.UpdateDevice(41, 0, bilingual("Huawei meter: waiting for midnight baseline", "Huawei mérő: várakozás az éjféli referenciaértékre"))
-			else:
-				self.UpdateDevice(41, 0, bilingual("Huawei meter: OK (daily values approximate)", "Huawei mérő: rendben (közelítő napi értékek)"))
-		except Exception as exc:
-			self.huaweiMeterUnavailable(communication_error=getattr(self, "native_meter_seen", False))
-			self.WriteLog(bilingual("Huawei meter read failed", "Huawei mérő lekérdezése sikertelen") + ": " + repr(exc), "Verbose")
-
-	def huaweiMeterUnavailable(self, communication_error=False):
-		# Optional meter: report state transitions only | Opcionális mérő: csak állapotváltozás naplózása
-		self.meter_data = {}
-		# Keep last values and counters if optional data is missing | Opcionális adathiány esetén az utolsó értékek és számlálók megőrzése
-		self._mark_timeout(range(28, 41), communication_error)
-		message = bilingual("Huawei energy meter unavailable", "A Huawei fogyasztásmérő nem elérhető")
-		self.UpdateDevice(41, 0, message)
-		if self.native_meter_available is not False:
-			Domoticz.Log(message)
-		self.native_meter_available = False
 
 
 	def calculateEnergy(self):
@@ -856,8 +794,7 @@ class BasePlugin:
 
 			self.inverter_data = {}
 			self.meter_data = {}
-			if self.external_idxs:
-				self.readP1Meter()
+			self.readP1Meter()
 			if self.bridge is None:
 				Domoticz.Error(bilingual('Inverter connection is not established. Trying to reconnect...', "Nincs kapcsolat az inverterrel. Újracsatlakozási kísérlet..."))
 				self.bridge = self._connectInverter()
@@ -865,9 +802,8 @@ class BasePlugin:
 					Domoticz.Log(bilingual('Reconnected successfully.', "Sikeres újracsatlakozás."))
 					# NEM TÉRHETÜNK VISSZA, HA SIKERES A RECONNECT, AZONNAL LE KELL KÉRDEZNI!
 				else:
-					self._mark_timeout(range(34, 40), True)
-					if not self.p1_idx:
-						self.huaweiMeterUnavailable(communication_error=True)
+					if self.meter_data:
+						self._mark_timeout(range(34, 40), True)
 					return # Visszatér, ha a reconnect sem sikerült
 
 			# The alarm block 32008..32010 is physically separate from PV
@@ -957,16 +893,13 @@ class BasePlugin:
 				if self.period_counter == 1 or self.period_counter % max(1, 600 // self.data_refresh_interval) == 0:
 					self.updateProductionPeriods()
 				self.readBatteryPower()
-				if not self.p1_idx:
-					self.readHuaweiMeter()
 				if self.meter_data:
 					self.calculateEnergy()
 
 
 			except Exception as e:
-				self._mark_timeout(range(34, 40), True)
-				if not self.p1_idx:
-					self.huaweiMeterUnavailable(communication_error=True)
+				if self.meter_data:
+					self._mark_timeout(range(34, 40), True)
 				Domoticz.Error(bilingual(f'Data fetch failed: {type(e).__name__}: {e!r}', f"Adatlekérdezési hiba: {type(e).__name__}: {e!r}"))
 				Domoticz.Log(bilingual('Closing connection and attempting to reconnect on next heartbeat...', "Kapcsolat lezárása; újracsatlakozás a következő időzített visszahíváskor..."))
 				self._closeConnection()
