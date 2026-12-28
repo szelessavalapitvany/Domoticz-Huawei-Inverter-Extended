@@ -3,14 +3,14 @@ Huawei Inverter Extended python plugin for Domoticz
 Original author: JWGracht
 Upstream development: csutihu (V3.2)
 Extended by: szelessav
-Version: 1.2.0 (2026-12-21)
+Version: 1.3.0 (2026-12-28)
 Sources: https://github.com/JWGracht/Domoticz-Huawei-Inverter
 https://github.com/csutihu/Domoticz-plugin-for-Huawei-SUN2000-Inverter
 """
 """
-<plugin key="Huawei_inverter_extended" name="Huawei Inverter Extended (modbus TCP/IP)" author="JWGracht, csutihu, Szelessav" version="1.2.0" wikilink="" externallink="https://github.com/szelessavalapitvany/Domoticz-Huawei-Inverter-Extended">
+<plugin key="Huawei_inverter_extended" name="Huawei Inverter Extended (modbus TCP/IP)" author="JWGracht, csutihu, Szelessav" version="1.3.0" wikilink="" externallink="https://github.com/szelessavalapitvany/Domoticz-Huawei-Inverter-Extended">
 	<description>
-		<h2>Huawei Inverter Extended Version: 1.2.0 (2026-12-21)</h2><br/>
+		<h2>Huawei Inverter Extended </h2> Version: 1.3.0 (2026-12-28)<br/>
 		Monitoring Huawei SUN2000 inverters using local Modbus TCP without cloud services.<br/>
 		Huawei SUN2000 inverterek monitorozása helyi Modbus TCP használatával, felhőszolgáltatás nélkül.
 		<br/><br/>
@@ -20,6 +20,9 @@ https://github.com/csutihu/Domoticz-plugin-for-Huawei-SUN2000-Inverter
 		<h3>Setup and configuration / Beállítás és konfigurálás</h3>
 		Enable Modbus TCP, enter the inverter IP address and configure optional P1 meter and additional inverter IDX values separated by commas.<br/>
 		Engedélyezd a Modbus TCP kapcsolatot, add meg az inverter IP-címét és opcionálisan a P1 mérő és további inverterek vesszővel elválasztott IDX értékeit.
+		<br/><br/>
+		Copy FusionSolar ZIP or XLSX reports for this inverter into the import folder and set Data import to Yes to fill missing completed daily production records.<br/>
+		Másold az ehhez az inverterhez tartozó FusionSolar ZIP vagy XLSX jelentéseket az import könyvtárba, majd válaszd az Adatimport Igen beállítást a hiányzó lezárt napi termelés pótlásához.
 		<br/><br/>
 		Supported: huawei-solar 2.4.0 or 2.4.5 with pymodbus 3.8.x; 2.5.0 with pymodbus 3.11.x.<br/>
 		Támogatott: huawei-solar 2.4.0 vagy 2.4.5 pymodbus 3.8.x verzióval; 2.5.0 pymodbus 3.11.x verzióval.
@@ -35,9 +38,14 @@ https://github.com/csutihu/Domoticz-plugin-for-Huawei-SUN2000-Inverter
 		<param field="Username" label="Domoticz Username" width="200px" required="false"/>
 		<param field="Password" label="Domoticz Password" width="200px" required="false"/>
 		<param field="Mode1" label="Inverter IP Address" width="200px" required="true"/>
-		<param field="Mode2" label="Modbus TCP Port" width="60px" required="true" default="502"/>
+		<param field="Mode2" label="Modbus TCP Port, Slave ID" width="120px" required="true" default="502,1"/>
 		<param field="Mode3" label="P1 or additional inverter IDX(s), comma-separated" width="300px" required="false"/>
-		<param field="Mode4" label="Modbus Slave ID" width="60px" required="true" default="1"/>
+		<param field="Mode4" label="Data import / Adatimport" width="100px">
+			<options>
+				<option label="No / Nem" value="No" default="true"/>
+				<option label="Yes / Igen" value="Yes"/>
+			</options>
+		</param>
 		<param field="Mode5" label="Update cycle minutes / Frissítési ciklus perc" width="60px" required="true" default="1"/>
 		<param field="Mode6" label="Logging Level" width="200px">
 			<options>
@@ -63,20 +71,17 @@ import math
 import base64
 import os
 import re
-from datetime import datetime
+import io
+import zipfile
+from decimal import Decimal, ROUND_HALF_UP
+from xml.etree import ElementTree
+from datetime import datetime, timedelta
 from urllib import request, parse
 from importlib.metadata import version, PackageNotFoundError
 from huawei_solar import AsyncHuaweiSolar
+from huawei_solar.exceptions import ConnectionException, ConnectionInterruptedException
 from huawei_solar.bridge import _create as _create_bridge_from_client
 from huawei_solar import register_names as rn
-
-class deviceparam:
-
-	def __init__(self, unit, nvalue, svalue):
-		self.unit = unit
-		self.nvalue = nvalue
-		self.svalue = svalue
-
 
 class TranslationLoader:
 
@@ -110,21 +115,19 @@ def bilingual(en, hu):
 
 
 class BasePlugin:
-	enabled = False
 	inverterserveraddress = "127.0.0.1"
 	inverterserverport = "502"
 	bridge = None
 	heartbeat_counter = 0
 	data_refresh_interval = 60
-	accumulated_yield_energy = 0
 
 	async_loop = None
 	ready = False
 	CONNECT_TIMEOUT = 25  # seconds; worst-case cleanup adds up to 5s
-	POLL_TIMEOUT = 40  # seconds; 26 register names can result in multiple Modbus requests
+	POLL_TIMEOUT = 40  # seconds; register names can result in multiple Modbus requests
 	CLOSE_TIMEOUT = 5  # seconds
 
-	# Keep the previous 26 data items, but NEVER batch 32008..32010 alarms
+	# NEVER batch 32008..32010 alarms
 	# with 32016..32019 PV strings: the 32011..32015 gap may be rejected by
 	# some inverters as Modbus exception 0x02 (illegal data address).
 	MEASUREMENT_REGISTERS = (
@@ -136,7 +139,6 @@ class BasePlugin:
 		rn.INTERNAL_TEMPERATURE, rn.ANTI_REVERSE_MODULE_1_TEMP,
 		rn.INV_MODULE_A_TEMP, rn.INV_MODULE_B_TEMP, rn.INV_MODULE_C_TEMP,
 		rn.EFFICIENCY, rn.DEVICE_STATUS, rn.FAULT_CODE,
-		rn.ACCUMULATED_YIELD_ENERGY, rn.DAILY_YIELD_ENERGY,
 	)
 	ALARM_REGISTERS = (rn.ALARM_1, rn.ALARM_2, rn.ALARM_3)
 
@@ -150,167 +152,112 @@ class BasePlugin:
 
 	def createDevices(self):
 
-		devicecreated = []
-
 		# Solar production | Napelemes termelés
 		if 1 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Energy Meter'), Unit=1, Type=243, Subtype=29, DeviceID="huawei_1", Switchtype=4, Used=1).Create()
-			devicecreated.append(deviceparam(1, 0, '0;0'))
+			Domoticz.Device(Name=self.tl.t('Energy Meter'), Unit=1, Type=243, Subtype=29, DeviceID="huawei_1", Switchtype=4, Options={"EnergyMeterMode": "1"}, Used=1).Create()
+			self.UpdateDevice(1, 0, '0;0')
 			self.addfavorite(Devices[1].ID)
-		if 2 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Daily Energy Meter'), Unit=2, Type=243, Subtype=29, DeviceID="huawei_2", Switchtype=4, Used=1).Create()
-			devicecreated.append(deviceparam(2, 0, '0;0'))
-		if 3 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Total Energy'), Unit=3, Type=113, Subtype=0, DeviceID="huawei_3", Used=1).Create()
-			devicecreated.append(deviceparam(3, 0, '0'))
 
 		# Inverter measurements | Inverter mérési adatok
 		if 4 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Internal Temp'), Unit=4, Type=80, Subtype=5, DeviceID="huawei_4", Used=1).Create()
-			devicecreated.append(deviceparam(4, 0, '0'))
+			self.UpdateDevice(4, 0, '0')
 		if 5 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Input Power'), Unit=5, Type=248, Subtype=1, DeviceID="huawei_5", Used=1).Create()
-			devicecreated.append(deviceparam(5, 0, '0'))
-		if 6 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Active Power'), Unit=6, Type=248, Subtype=1, DeviceID="huawei_6", Used=1).Create()
-			devicecreated.append(deviceparam(6, 0, '0'))
+			self.UpdateDevice(5, 0, '0')
 		if 7 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Reactive Power'), Unit=7, Type=248, Subtype=1, DeviceID="huawei_7", Used=1).Create()
-			devicecreated.append(deviceparam(7, 0, '0'))
+			self.UpdateDevice(7, 0, '0')
 		if 8 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter Efficiency'), Unit=8, Type=243, Subtype=6, DeviceID="huawei_8", Used=1).Create()
-			devicecreated.append(deviceparam(8, 0, '0'))
+			self.UpdateDevice(8, 0, '0')
 
 		# AC phase voltage | AC fázisfeszültség
 		if 9 not in Devices:
 			Domoticz.Device(Name=self.tl.t('L1 Voltage'), Unit=9, Type=243, Subtype=8, DeviceID="huawei_9", Used=1).Create()
-			devicecreated.append(deviceparam(9, 0, '0'))
+			self.UpdateDevice(9, 0, '0')
 		if 10 not in Devices:
 			Domoticz.Device(Name=self.tl.t('L2 Voltage'), Unit=10, Type=243, Subtype=8, DeviceID="huawei_10", Used=1).Create()
-			devicecreated.append(deviceparam(10, 0, '0'))
+			self.UpdateDevice(10, 0, '0')
 		if 11 not in Devices:
 			Domoticz.Device(Name=self.tl.t('L3 Voltage'), Unit=11, Type=243, Subtype=8, DeviceID="huawei_11", Used=1).Create()
-			devicecreated.append(deviceparam(11, 0, '0'))
+			self.UpdateDevice(11, 0, '0')
 
 		# AC phase current | AC fázisáramerősség
 		if 12 not in Devices:
 			Domoticz.Device(Name=self.tl.t('L1 Current'), Unit=12, Type=243, Subtype=23, DeviceID="huawei_12", Used=1).Create()
-			devicecreated.append(deviceparam(12, 0, '0'))
+			self.UpdateDevice(12, 0, '0')
 		if 13 not in Devices:
 			Domoticz.Device(Name=self.tl.t('L2 Current'), Unit=13, Type=243, Subtype=23, DeviceID="huawei_13", Used=1).Create()
-			devicecreated.append(deviceparam(13, 0, '0'))
+			self.UpdateDevice(13, 0, '0')
 		if 14 not in Devices:
 			Domoticz.Device(Name=self.tl.t('L3 Current'), Unit=14, Type=243, Subtype=23, DeviceID="huawei_14", Used=1).Create()
-			devicecreated.append(deviceparam(14, 0, '0'))
+			self.UpdateDevice(14, 0, '0')
 
 		# PV voltage and current | PV feszültség és áramerősség
 		if 15 not in Devices:
 			Domoticz.Device(Name=self.tl.t('PV1 Voltage'), Unit=15, Type=243, Subtype=8, DeviceID="huawei_15", Used=1).Create()
-			devicecreated.append(deviceparam(15, 0, '0'))
+			self.UpdateDevice(15, 0, '0')
 		if 16 not in Devices:
 			Domoticz.Device(Name=self.tl.t('PV2 Voltage'), Unit=16, Type=243, Subtype=8, DeviceID="huawei_16", Used=1).Create()
-			devicecreated.append(deviceparam(16, 0, '0'))
+			self.UpdateDevice(16, 0, '0')
 		if 17 not in Devices:
 			Domoticz.Device(Name=self.tl.t('PV1 Current'), Unit=17, Type=243, Subtype=23, DeviceID="huawei_17", Used=1).Create()
-			devicecreated.append(deviceparam(17, 0, '0'))
+			self.UpdateDevice(17, 0, '0')
 		if 18 not in Devices:
 			Domoticz.Device(Name=self.tl.t('PV2 Current'), Unit=18, Type=243, Subtype=23, DeviceID="huawei_18", Used=1).Create()
-			devicecreated.append(deviceparam(18, 0, '0'))
+			self.UpdateDevice(18, 0, '0')
 
 		# Additional temperatures | További hőmérsékletek
 		if 19 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Anti Reverse Temp'), Unit=19, Type=80, Subtype=5, DeviceID="huawei_19", Used=1).Create()
-			devicecreated.append(deviceparam(19, 0, '0'))
+			self.UpdateDevice(19, 0, '0')
 		if 20 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter L1 Modul Temp'), Unit=20, Type=80, Subtype=5, DeviceID="huawei_20", Used=1).Create()
-			devicecreated.append(deviceparam(20, 0, '0'))
+			self.UpdateDevice(20, 0, '0')
 		if 21 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter L2 Modul Temp'), Unit=21, Type=80, Subtype=5, DeviceID="huawei_21", Used=1).Create()
-			devicecreated.append(deviceparam(21, 0, '0'))
+			self.UpdateDevice(21, 0, '0')
 		if 22 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter L3 Modul Temp'), Unit=22, Type=80, Subtype=5, DeviceID="huawei_22", Used=1).Create()
-			devicecreated.append(deviceparam(22, 0, '0'))
+			self.UpdateDevice(22, 0, '0')
 
 		# Inverter information and status | Inverter információk és állapot
 		if 23 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter model'), Unit=23, Type=243, DeviceID="huawei_23", Subtype=19, Used=1).Create()
-			devicecreated.append(deviceparam(23, 0, '-'))
+			self.UpdateDevice(23, 0, '-')
 		if 24 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter serial number'), Unit=24, Type=243, DeviceID="huawei_24", Subtype=19, Used=1).Create()
-			devicecreated.append(deviceparam(24, 0, '-'))
+			self.UpdateDevice(24, 0, '-')
 		if 25 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Inverter rated power'), Unit=25, Type=243, DeviceID="huawei_25", Subtype=31, Options={"Custom": "1;W"}, Used=1).Create()
-			devicecreated.append(deviceparam(25, 0, '0'))
+			self.UpdateDevice(25, 0, '0')
 		if 26 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Device Status'), Unit=26, Type=243, Subtype=19, DeviceID="huawei_26", Used=1).Create()
-			devicecreated.append(deviceparam(26, 0, '-'))
+			self.UpdateDevice(26, 0, '-')
 			self.addfavorite(Devices[26].ID)
 		if 27 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Alert'), Unit=27, Type=243, Subtype=19, DeviceID="huawei_27", Used=1).Create()
-			devicecreated.append(deviceparam(27, 0, '-'))
+			self.UpdateDevice(27, 0, '-')
 
-		# External energy meter | Külső fogyasztásmérő
-		if 28 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Grid import'), Unit=28, Type=243, DeviceID="huawei_28", Subtype=29, Switchtype=0, Used=1).Create()
-			devicecreated.append(deviceparam(28, 0, '0;0'))
-		if 29 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Grid export'), Unit=29, Type=243, DeviceID="huawei_29", Subtype=29, Switchtype=4, Used=1).Create()
-			devicecreated.append(deviceparam(29, 0, '0;0'))
-			self.addfavorite(Devices[29].ID)
-		if 30 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Daily grid import'), Unit=30, Type=243, DeviceID="huawei_30", Subtype=31, Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(30, 0, '0'))
-		if 31 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Daily grid export'), Unit=31, Type=243, DeviceID="huawei_31", Subtype=31, Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(31, 0, '0'))
-		if 32 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Grid import power'), Unit=32, Type=243, DeviceID="huawei_32", Subtype=31, Options={"Custom": "1;kW"}, Used=1).Create()
-			devicecreated.append(deviceparam(32, 0, '0'))
-		if 33 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Grid export power'), Unit=33, Type=243, DeviceID="huawei_33", Subtype=31, Options={"Custom": "1;kW"}, Used=1).Create()
-			devicecreated.append(deviceparam(33, 0, '0'))
 
 		# Calculated energy measurements | Számított energetikai adatok
-		if 34 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Instantaneous consumption'), Unit=34, Type=243, DeviceID="huawei_34", Subtype=31, Options={"Custom": "1;kW"}, Used=1).Create()
-			devicecreated.append(deviceparam(34, 0, '0'))
-		if 35 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Instantaneous self-consumption'), Unit=35, Type=243, DeviceID="huawei_35", Subtype=31, Options={"Custom": "1;kW"}, Used=1).Create()
-			devicecreated.append(deviceparam(35, 0, '0'))
 		if 36 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Self-consumption ratio'), Unit=36, Type=243, DeviceID="huawei_36", Subtype=31, Options={"Custom": "1;%"}, Used=1).Create()
-			devicecreated.append(deviceparam(36, 0, '0'))
+			self.UpdateDevice(36, 0, '0')
 			self.addfavorite(Devices[36].ID)
 		if 37 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Self-sufficiency ratio'), Unit=37, Type=243, DeviceID="huawei_37", Subtype=31, Options={"Custom": "1;%"}, Used=1).Create()
-			devicecreated.append(deviceparam(37, 0, '0'))
+			self.UpdateDevice(37, 0, '0')
 			self.addfavorite(Devices[37].ID)
-		if 38 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Daily household consumption'), Unit=38, Type=243, DeviceID="huawei_38", Subtype=31, Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(38, 0, '0'))
-		if 39 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Daily solar self-consumption'), Unit=39, Type=243, DeviceID="huawei_39", Subtype=31, Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(39, 0, '0'))
-		if 40 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Daily grid energy balance'), Unit=40, Type=243, DeviceID="huawei_40", Subtype=31, Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(40, 0, '0'))
-		if 41 not in Devices:
-			Domoticz.Device(Name=self.tl.t('Energy meter status'), Unit=41, Type=243, DeviceID="huawei_41", Subtype=19, Used=1).Create()
-			devicecreated.append(deviceparam(41, 0, '-'))
 
 		# Periodic production from actual Domoticz history | Időszakos termelés a rendelkezésre álló Domoticz előzményekből
 		if 42 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Monthly Energy'), Unit=42, Type=243, Subtype=31, DeviceID="huawei_42", Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(42, 0, '0'))
+			self.UpdateDevice(42, 0, '0')
 		if 43 not in Devices:
 			Domoticz.Device(Name=self.tl.t('Yearly Energy'), Unit=43, Type=243, Subtype=31, DeviceID="huawei_43", Options={"Custom": "1;kWh"}, Used=1).Create()
-			devicecreated.append(deviceparam(43, 0, '0'))
-
-		# Initialize newly created devices | Új eszközök inicializálása
-		for device in devicecreated:
-			self.UpdateDevice(device.unit, device.nvalue, device.svalue)
-
-
+			self.UpdateDevice(43, 0, '0')
 
 	def _run_async_task(self, coro, description="async operation", timeout=40, log_errors=True):
 		description_hu = {"async operation": "Aszinkron művelet", "Data polling": "Adatlekérdezés", "Inverter identification": "Inverter azonosítása", "Inverter connection": "Inverterkapcsolat", "Connection close": "Kapcsolat lezárása"}.get(description, description)
@@ -377,24 +324,13 @@ class BasePlugin:
 		except Exception:
 			self.statussupported = False
 		Domoticz.Log(bilingual("Huawei Inverter Extended started", "Huawei Inverter Extended elindult"))
-		# Parse unique external devices regardless of their order | Külső eszközök egyedi IDX-listája, sorrendtől függetlenül
-		self.external_idxs = []
-		for entry in Parameters.get("Mode3", "").split(","):
-			entry = entry.strip()
-			if not entry:
-				continue
-			if not entry.isdecimal() or int(entry) < 1:
-				Domoticz.Error(bilingual("Invalid external IDX ignored: " + entry, "Érvénytelen külső IDX kihagyva: " + entry))
-				continue
-			if int(entry) not in self.external_idxs:
-				self.external_idxs.append(int(entry))
-		self.p1_idx = ""
-		self.extra_inverters = {}
-		self.external_meter_error = False
+		self.additional_power = 0
 		self.battery_power = None
 		self.battery_supported = False
 		self.battery_checked = False
 		self.period_counter = 0
+		self.period_date = None
+		self.standby_blocked = False
 		self.inverter_info_ready = False
 		self.inverter_data = {}
 		self.meter_data = {}
@@ -409,13 +345,17 @@ class BasePlugin:
 		# V3.0 exited on huawei-solar 2.5.0 BEFORE this step and heartbeats
 		# attempted to use the default 127.0.0.1:502 instead of the inverter.
 		self.inverterserveraddress = Parameters["Mode1"].strip()
-		self.inverterserverport = Parameters["Mode2"].strip()
+		target = Parameters["Mode2"].split(",")
+		self.inverterserverport = target[0].strip()
 		if not self.inverterserveraddress:
 			Domoticz.Error(bilingual('Inverter address is empty; disabling callbacks', "Az inverter címe üres; a visszahívások letiltva"))
 			return
 		try:
 			port = int(self.inverterserverport)
-			self.slave_id = int(Parameters.get("Mode4", "1") or "1")
+			legacy_slave = Parameters.get("Mode4", "1").strip()
+			if len(target) > 2:
+				raise ValueError("Expected port,slave | Elvárt formátum: port,slave")
+			self.slave_id = int(target[1].strip() if len(target) == 2 else (legacy_slave if legacy_slave.isdecimal() else "1"))
 			if not 0 <= self.slave_id <= 247:
 				raise ValueError(bilingual('Invalid Modbus slave ID', 'Érvénytelen Modbus slave ID'))
 			if not 1 <= port <= 65535:
@@ -459,10 +399,211 @@ class BasePlugin:
 
 		Domoticz.Log(bilingual(f'Modbus target: {self.inverterserveraddress}:{port}, slave={self.slave_id}', f"Modbus célcím: {self.inverterserveraddress}:{port}, slave={self.slave_id}"))
 		Domoticz.Log(bilingual(f'Data Refresh Interval: {self.data_refresh_interval} seconds.', f"Adatfrissítési idő: {self.data_refresh_interval} másodperc."))
+		# Start history import before normal inverter polling | Előzmények importálása a normál lekérdezés előtt
+		requested = Parameters.get("Mode4") == "Yes"
+		import_folder = os.path.join(Parameters["HomeFolder"], "import")
+		try:
+			os.makedirs(import_folder, exist_ok=True)
+		except OSError as exc:
+			if requested:
+				Domoticz.Error("Import directory unavailable | Importkönyvtár nem érhető el: " + str(exc))
+		if not self.importHistory(import_folder, requested):
+			return
+		if requested and self.import_completed:
+			try:
+				self.resetImportMode()
+			except Exception as exc:
+				Domoticz.Error("Import reset failed | Import visszaállítási hiba: " + str(exc))
 		Domoticz.Heartbeat(30)
 		self.ready = True
-		self.bridge = self._connectInverter()
+		self.bridge = self._connectInverter(self.isNight())
 
+
+
+	def readImportFiles(self, folder):
+		# Read XLSX/ZIP without extraction or external Python packages | XLSX/ZIP olvasása kibontás és külső Python-csomag nélkül
+		ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+		headers = (("statisztikai idő", "statistical time"), ("inverter hozama (kwh)", "inverter yield (kwh)"), ("teljes hozam (kwh)", "total yield (kwh)"))
+		records = {}
+		today = datetime.now().date()
+		limit = 20 * 1024 * 1024
+
+		def read_xlsx(source):
+			with zipfile.ZipFile(source) as book:
+				for member in ("xl/worksheets/sheet1.xml", "xl/sharedStrings.xml"):
+					if member in book.namelist() and book.getinfo(member).file_size > limit:
+						raise ValueError("XLSX XML too large | Túl nagy XLSX XML")
+				strings = []
+				if "xl/sharedStrings.xml" in book.namelist():
+					strings = ["".join(t.text or "" for t in item.iter(ns + "t")) for item in ElementTree.fromstring(book.read("xl/sharedStrings.xml"))]
+				sheet = ElementTree.fromstring(book.read("xl/worksheets/sheet1.xml"))
+				columns = None
+				for row in sheet.iter(ns + "row"):
+					cells = {}
+					for cell in row.findall(ns + "c"):
+						col = re.sub(r"[0-9]+$", "", cell.get("r", ""))
+						if cell.get("t") == "inlineStr":
+							value = "".join(t.text or "" for t in cell.iter(ns + "t"))
+						else:
+							value = cell.findtext(ns + "v", "")
+							if cell.get("t") == "s" and value:
+								value = strings[int(value)]
+						cells[col] = value.strip()
+					if columns is None:
+						found = [next((col for col, value in cells.items() if " ".join(value.lower().split()) in names), None) for names in headers]
+						if all(found):
+							columns = found
+						continue
+					day, production, counter = (cells.get(col, "") for col in columns)
+					if not day or production in ("", "-", "--") or counter in ("", "-", "--"):
+						continue
+					date = datetime.strptime(day, "%Y-%m-%d").date()
+					if date >= today:
+						continue
+					energy = Decimal(production.replace(",", "."))
+					total = Decimal(counter.replace(",", "."))
+					if not energy.is_finite() or not total.is_finite() or energy < 0 or total < energy:
+						raise ValueError("Invalid daily energy | Érvénytelen napi energia: " + day)
+					values = (int((total * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP)), int((energy * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+					if day in records and records[day] != values:
+						raise ValueError("Conflicting export records | Eltérő exportadatok: " + day)
+					records[day] = values
+				if columns is None:
+					raise ValueError("Missing FusionSolar report headers | Hiányzó FusionSolar jelentésfejléc")
+
+		for filename in sorted(os.listdir(folder)):
+			path = os.path.join(folder, filename)
+			if not os.path.isfile(path) or not filename.lower().endswith((".zip", ".xlsx")):
+				continue
+			try:
+				if filename.lower().endswith(".xlsx"):
+					if os.path.getsize(path) > limit:
+						raise ValueError("XLSX too large | Túl nagy XLSX")
+					read_xlsx(path)
+				else:
+					with zipfile.ZipFile(path) as archive:
+						for member in archive.infolist():
+							if not member.is_dir() and member.filename.lower().endswith(".xlsx") and not os.path.basename(member.filename).startswith(("~$", "._")):
+								if member.file_size > limit:
+									raise ValueError("XLSX too large | Túl nagy XLSX")
+								read_xlsx(io.BytesIO(archive.read(member)))
+			except Exception as exc:
+				raise ValueError(filename + ": " + str(exc)) from exc
+		return records
+
+	def importHistory(self, folder, requested):
+		# Return False only if normal measurement mode cannot be guaranteed | Csak bizonytalan normál mérési mód esetén térünk vissza False értékkel
+		self.import_completed = False
+		device = Devices[1]
+		idx = int(device.ID)
+		options = dict(device.Options)
+		if not requested and str(options.get("AddDBLogEntry", "false")).lower() != "true":
+			return True
+		data = DomoticzAPI("type=command&param=getdevices&rid=" + str(idx))
+		if not data or not data.get("result") or str(data["result"][0].get("idx")) != str(idx) or str(data["result"][0].get("Used")).lower() not in ("1", "true"):
+			Domoticz.Error("Import requires an enabled production device | Az importhoz aktív termelési eszköz szükséges")
+			return str(options.get("AddDBLogEntry", "false")).lower() != "true"
+		metadata = data["result"][0]
+		normal_options = dict(options)
+		normal_options["AddDBLogEntry"] = "false"
+		if str(normal_options.get("EnergyMeterMode")) != "1":
+			Domoticz.Error("Import requires calculated energy meter mode | Az importhoz önszámláló energiamérő szükséges")
+			return str(options.get("AddDBLogEntry", "false")).lower() != "true"
+
+		def set_history_mode(enabled):
+			current_options = dict(normal_options)
+			current_options["AddDBLogEntry"] = "true" if enabled else "false"
+			encoded = base64.b64encode(";".join(f"{key}:{value}" for key, value in current_options.items()).encode("utf-8")).decode("ascii")
+			result = DomoticzAPI({"type": "command", "param": "setused", "idx": idx, "used": "true", "name": metadata["Name"], "description": metadata.get("Description", ""), "switchtype": metadata.get("SwitchTypeVal", 4), "customimage": metadata.get("CustomImage", 0), "options": encoded})
+			return bool(result and result.get("status") == "OK")
+
+		def read_history(year):
+			result = DomoticzAPI("type=command&param=graph&sensor=counter&range=year&actyear={}&idx={}".format(year, idx))
+			if not result or result.get("title") != "Graph counter year" or not isinstance(result.get("result", []), list):
+				raise ValueError("History unavailable | Az előzmények nem elérhetők: " + str(year))
+			return {row["d"]: row for row in result.get("result", []) if len(row["d"]) == 10 and row["d"].startswith(str(year) + "-")}
+
+		# Recover a temporary import flag from an interrupted run | Megszakadt import ideiglenes jelzőjének visszaállítása
+		if str(options.get("AddDBLogEntry", "false")).lower() == "true" and not set_history_mode(False):
+			Domoticz.Error("Cannot restore normal meter mode, polling disabled | A normál mérési mód nem állítható vissza, lekérdezés letiltva")
+			return False
+		if not requested:
+			return True
+		restored = True
+		written = {}
+		try:
+			records = self.readImportFiles(folder)
+			if not records:
+				Domoticz.Log("No importable records | Nincs importálható adat")
+				self.import_completed = True
+				return True
+			years = sorted({int(day[:4]) for day in records})
+			existing = {year: read_history(year) for year in years}
+			pending = {day: values for day, values in records.items() if day not in existing[int(day[:4])]}
+			Domoticz.Log("Import: {} source days, {} existing, {} missing | Import: {} forrásnap, {} meglévő, {} hiányzó".format(len(records), len(records)-len(pending), len(pending), len(records), len(records)-len(pending), len(pending)))
+			if not pending:
+				self.import_completed = True
+				return True
+			# Historical API writes only completed missing days | Csak lezárt, hiányzó napok írása a történeti API-val
+			restored = False
+			try:
+				if not set_history_mode(True):
+					raise ValueError("Cannot enable history mode | A történeti mód nem engedélyezhető")
+				for year in years:
+					# Re-read immediately before writing this year | Év írása előtt ismételt ellenőrzés
+					current = read_history(year)
+					for day, (counter, energy) in sorted(pending.items()):
+						if int(day[:4]) != year or day in current:
+							continue
+						result = DomoticzAPI("type=command&param=udevice&idx={}&nvalue=0&svalue={};{};{}".format(idx, counter, energy, day))
+						if not result:
+							raise ValueError("History write failed | Történeti írás sikertelen: " + day)
+						written[day] = energy
+						if len(written) == 1:
+							check = read_history(year).get(day, {})
+							value = float(check.get("v", "nan"))
+							if not math.isfinite(value) or abs(value * 1000 - energy) > 0.5:
+								raise ValueError("First import verification failed | Első importbejegyzés ellenőrzése sikertelen: " + day)
+			finally:
+				restored = set_history_mode(False)
+			if restored:
+				for year in years:
+					check = read_history(year)
+					for day, energy in written.items():
+						if int(day[:4]) == year:
+							value = float(check.get(day, {}).get("v", "nan"))
+							if not math.isfinite(value) or abs(value * 1000 - energy) > 0.5:
+								raise ValueError("Import verification failed | Import ellenőrzése sikertelen: " + day)
+				self.import_completed = True
+				Domoticz.Log("Import complete: {} days | Import kész: {} nap".format(len(written), len(written)))
+		except Exception as exc:
+			Domoticz.Error("Import failed | Importálási hiba: " + str(exc))
+		if not restored:
+			Domoticz.Error("Cannot restore normal meter mode, polling disabled | A normál mérési mód nem állítható vissza, lekérdezés letiltva")
+		return restored
+
+	def resetImportMode(self):
+		# Asynchronous reset, as in HomeWizard | Aszinkron visszaállítás, mint a HomeWizard pluginban
+		data = DomoticzAPI("type=command&param=gethardware")
+		hardware = next((row for row in (data or {}).get("result", []) if str(row["idx"]) == str(Parameters["HardwareID"])), None)
+		if hardware is None:
+			Domoticz.Error("Cannot reset import setting | Az importbeállítás nem állítható vissza")
+			return
+		params = {"type": "command", "param": "updatehardware", "idx": hardware["idx"], "htype": hardware["Type"], "name": hardware["Name"], "enabled": hardware["Enabled"], "address": hardware["Address"], "port": hardware["Port"], "serialport": hardware["SerialPort"], "username": Parameters["Username"], "password": Parameters["Password"], "extra": hardware["Extra"], "datatimeout": hardware["DataTimeout"], "loglevel": hardware["LogLevel"], "Mode1": hardware["Mode1"], "Mode2": "{},{}".format(self.inverterserverport, self.slave_id), "Mode3": hardware["Mode3"], "Mode4": "No", "Mode5": hardware["Mode5"], "Mode6": hardware["Mode6"]}
+		self.importResetURL = "/json.htm?" + parse.urlencode(params)
+		self.importResetConnection = Domoticz.Connection(Name="ImportReset", Transport="TCP/IP", Protocol="HTTP", Address=Parameters["Address"], Port=str(Parameters["Port"]))
+		self.importResetConnection.Connect()
+
+	def onConnect(self, Connection, Status, Description):
+		if Connection.Name != "ImportReset":
+			return
+		if Status != 0:
+			Domoticz.Error("Import reset connection failed | Import visszaállítási kapcsolat sikertelen: " + str(Description))
+			return
+		headers = {"Accept": "application/json"}
+		if Parameters.get("Username"):
+			headers["Authorization"] = "Basic " + base64.b64encode((Parameters["Username"] + ":" + Parameters["Password"]).encode()).decode("ascii")
+		Connection.Send({"Verb": "GET", "URL": self.importResetURL, "Headers": headers})
 
 
 	def addfavorite(self, deviceidx):
@@ -483,23 +624,6 @@ class BasePlugin:
 		elif level == "Normal":
 			Domoticz.Log(message)
 
-	def _mark_timeout(self, units, state):
-		for unit in units:
-			if unit in Devices:
-				try:
-					Devices[unit].Update(nValue=Devices[unit].nValue,
-											sValue=Devices[unit].sValue, TimedOut=int(state))
-				except Exception as exc:
-					Domoticz.Debug(bilingual('Timeout flag update failed: ' + str(exc), "Az időtúllépési jelző frissítése sikertelen: " + str(exc)))
-
-	@staticmethod
-	def _number(value):
-		# Domoticz P1 JSON: power in W, counters in kWh.
-		number = float(str(value).strip().split()[0])
-		if not math.isfinite(number) or number < 0:
-			raise ValueError(bilingual('Invalid meter measurement', 'Érvénytelen fogyasztásmérő adat'))
-		return number
-
 	@staticmethod
 	def _power_watts(value):
 		# Convert declared W/kW units without guessing | W/kW mértékegységek kezelése találgatás nélkül
@@ -507,6 +631,8 @@ class BasePlugin:
 		if not match:
 			raise ValueError(bilingual("Invalid power value: " + str(value), "Érvénytelen teljesítmény: " + str(value)))
 		num = float(match.group(1).replace(",", "."))
+		if not math.isfinite(num):
+			raise ValueError("Invalid power | Érvénytelen teljesítmény")
 		unit = match.group(2).lower()
 		if unit in ("", "w", "watt", "watts"):
 			return num
@@ -515,117 +641,70 @@ class BasePlugin:
 		raise ValueError(bilingual("Unsupported power unit: " + unit, "Nem támogatott teljesítményegység: " + unit))
 
 	def readP1Meter(self):
-		# Detect by available fields, not by device type or vendor | Mezőalapú felismerés, nem típus vagy gyártó alapján
-		self.extra_inverters = {}
-		self.p1_idx = ""
-		self.external_meter_error = False
-		own_idx = Devices[1].ID if 1 in Devices else None
-		for idx in self.external_idxs:
-			if str(idx) == str(own_idx):
-				Domoticz.Debug(bilingual("Own inverter IDX skipped: " + str(idx), "Saját inverter IDX kihagyva: " + str(idx)))
+		# Read only the values needed for the balance | Csak az energiamérleghez szükséges adatok lekérdezése
+		self.meter_data = {}
+		self.additional_power = 0
+		meter = None
+		valid = True
+		seen = set()
+		own = {int(device.ID) for device in Devices.values()}
+		for item in Parameters.get("Mode3", "").split(","):
+			item = item.strip()
+			if not item:
 				continue
 			try:
+				idx = int(item)
+				if idx <= 0:
+					raise ValueError("Invalid IDX | Érvénytelen IDX")
+				if idx in seen or idx in own:
+					continue
+				seen.add(idx)
 				payload = DomoticzAPI("type=command&param=getdevices&rid=" + str(idx))
-				if payload is None or not payload.get("result"):
-					raise ValueError("Missing Domoticz response | Hiányzó Domoticz válasz")
+				if not payload or not payload.get("result"):
+					raise ValueError("Device unavailable | Az eszköz nem elérhető")
 				device = payload["result"][0]
 				if str(device.get("idx")) != str(idx):
 					raise ValueError("IDX mismatch | IDX eltérés")
-				if str(device.get("DeviceID", "")).lower() == "huawei_1" and str(device.get("HardwareID", "")) == str(Parameters.get("HardwareID", "")):
-					continue
-				if any(str(device.get(k, False)).lower() in ("true", "1") for k in ("HaveTimeout", "HardwareDisabled")):
-					raise ValueError("Timed out or disabled | Időtúllépés vagy letiltott eszköz")
-				keys = device.keys()
-				if all(k in keys for k in ("Usage", "UsageDeliv", "Counter", "CounterDeliv")):
-					if self.p1_idx:
-						Domoticz.Log(bilingual("Additional bidirectional meter ignored: " + str(idx), "További kétirányú mérő kihagyva: " + str(idx)))
-						continue
-					ip, ep = self._power_watts(device["Usage"]), self._power_watts(device["UsageDeliv"])
-					ti, te = self._number(device["Counter"]), self._number(device["CounterDeliv"])
-					di = self._number(device["CounterToday"]) if "CounterToday" in keys else None
-					de = self._number(device["CounterDelivToday"]) if "CounterDelivToday" in keys else None
-					self.updateMeter(ip, ep, ti, te, di, de)
-					self.p1_idx = str(idx)
-					self.UpdateDevice(41, 0, bilingual("P1 meter: OK", "P1 mérő: rendben"))
-				elif "Usage" in keys and ("CounterToday" in keys or "Counter" in keys) and "UsageDeliv" not in keys and "CounterDeliv" not in keys:
-					self.extra_inverters[idx] = max(0.0, self._power_watts(device["Usage"]))
+				if any(str(device.get(key, False)).lower() in ("true", "1") for key in ("HaveTimeout", "HardwareDisabled")):
+					raise ValueError("Device timed out or disabled | Eszköz időtúllépés vagy letiltás")
+				if all(key in device for key in ("Usage", "UsageDeliv", "Counter", "CounterDeliv")):
+					if meter is not None:
+						raise ValueError("Multiple P1 meters | Több P1 mérő")
+					meter = {"import_power": max(0, self._power_watts(device["Usage"])), "export_power": max(0, self._power_watts(device["UsageDeliv"]))}
+				elif "Usage" in device and ("CounterToday" in device or "Counter" in device) and "UsageDeliv" not in device and "CounterDeliv" not in device:
+					self.additional_power += max(0, self._power_watts(device["Usage"]))
 				else:
-					Domoticz.Debug(bilingual("Unsupported external device skipped: " + str(idx), "Nem támogatott külső eszköz kihagyva: " + str(idx)))
-			except Exception as exc:
-				self.external_meter_error = True
-				Domoticz.Error(bilingual("External IDX read failed: ", "Külső IDX lekérdezési hiba: ") + str(idx) + ": " + str(exc))
-
-		# External communication error | Külső kommunikációs hiba
-		if self.external_idxs and not self.p1_idx and self.external_meter_error:
-			self._mark_timeout(range(28, 41), True)
-			self.UpdateDevice(41, 0, bilingual("External meter/inverter unavailable", "Külső mérő/inverter nem elérhető"))
-
-		# No P1 meter configured | Nincs P1 mérő beállítva
-		elif not self.p1_idx:
-			for unit in (28, 29):
-				if unit in Devices:
-					self.UpdateDevice(unit, 0, "0;" + str(Devices[unit].sValue).split(";")[-1])
-			for unit in range(30, 41):
-				self.UpdateDevice(unit, 0, "0")
-			self.UpdateDevice(41, 0, bilingual("P1 meter not configured", "P1 mérő nincs beállítva"))
-
-		if self.loglevel == "Verbose":
-			self.WriteLog(bilingual("Additional inverter power (W): ", "További inverterek teljesítménye (W): ") + str(self.extra_inverters), "Verbose")
-
-
-	def updateMeter(self, ip, ep, ti, te, di=None, de=None):
-		# Power in W, cumulative and daily energy in kWh | Teljesítmény W-ban, energia kWh-ban
-		self.UpdateDevice(28, 0, f"{ip};{ti * 1000:.3f}")
-		self.UpdateDevice(29, 0, f"{ep};{te * 1000:.3f}")
-		self.UpdateDevice(32, 0, round(ip / 1000, 3))
-		self.UpdateDevice(33, 0, round(ep / 1000, 3))
-		self.meter_data = dict(ip=ip, ep=ep, di=di, de=de)
-		if di is None or de is None:
-			self._mark_timeout((30, 31, 38, 39, 40), False)
-		else:
-			self.UpdateDevice(30, 0, round(di, 3))
-			self.UpdateDevice(31, 0, round(de, 3))
-			self.UpdateDevice(40, 0, round(de - di, 3))
-
+					raise ValueError("Unsupported device fields | Nem támogatott eszközmezők")
+			except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
+				valid = False
+				Domoticz.Error("External IDX {} | Külső IDX {}: {}".format(item, item, exc))
+		if not valid:
+			return
+		# No P1 configured | Nincs P1 mérő beállítva
+		if meter is None:
+			self.UpdateDevice(36, 0, 0)
+			self.UpdateDevice(37, 0, 0)
+			return
+		self.meter_data = meter
+		self.WriteLog("P1 data | P1 adatok: " + str(meter) + "; Additional power (W) | További termelés (W): " + str(self.additional_power), "Verbose")
 
 	def calculateEnergy(self):
-		try:
-			m = self.meter_data
-			# Own production device is never changed | A saját termelési eszköz értéke változatlan
-			production = max(0.0, self.inverter_data["power"]) + sum(self.extra_inverters.values())
-			daily = self.inverter_data["daily"]
-			if (self.battery_supported and self.battery_power is None) or (self.battery_power is not None and abs(self.battery_power) > 1):
-				self._mark_timeout(range(34, 40), False)
-				self.UpdateDevice(41, 0, bilingual("Battery active: battery-free balance disabled", "Aktív akkumulátor: az akkumulátor nélküli energiamérleg letiltva"))
-				return
-			# Net site exchange, matching Solplanet's instantaneous convention.
-			net = m["ip"] - m["ep"]
-			consumption = production + net
-			own = production - m["ep"]
-			if not all(math.isfinite(x) for x in (production, daily, consumption, own)):
-				raise ValueError(bilingual('Non-finite energy data', 'Nem véges energiaadat'))
-			if consumption < 0 or own < 0:
-				self._mark_timeout(range(34, 38), True)
-				self.UpdateDevice(41, 0, bilingual('Instantaneous balance inconsistent', 'A pillanatnyi energiaegyenleg ellentmondásos'))
-			else:
-				for unit, value in ((34, consumption / 1000), (35, own / 1000),
-									(36, 100 * own / production if production else 0),
-									(37, 100 * own / consumption if consumption else 0)):
-					self.UpdateDevice(unit, 0, round(value, 3))
-			# Do not invent daily energy for additional inverters | Más inverterek napi energiáját nem becsüljük
-			if self.extra_inverters or m["di"] is None or m["de"] is None:
-				self._mark_timeout((38, 39), False)
-				return
-			daily_own = daily - m["de"]
-			if daily_own < 0 or daily < 0:
-				self._mark_timeout((38, 39), True)
-				self.UpdateDevice(41, 0, bilingual('Daily balance inconsistent', 'A napi energiaegyenleg ellentmondásos'))
-			else:
-				self.UpdateDevice(38, 0, round(daily_own + m["di"], 3))
-				self.UpdateDevice(39, 0, round(daily_own, 3))
-		except Exception as exc:
-			self._mark_timeout(range(34, 40), True)
-			Domoticz.Error(bilingual('Energy balance failed: ' + str(exc), "Az energiaegyenleg számítása sikertelen: " + str(exc)))
+		if not self.inverter_data or not self.meter_data:
+			return
+		# Battery-free balance only | Csak akkumulátor nélküli energiamérleg
+		if (self.battery_supported and self.battery_power is None) or (self.battery_power is not None and abs(self.battery_power) > 1):
+			return
+		production = max(0, self.inverter_data["power"]) + self.additional_power
+		import_power = self.meter_data["import_power"]
+		export_power = self.meter_data["export_power"]
+		consumption = max(0, production + import_power - export_power)
+		self_consumption = max(0, production - export_power)
+		if not all(math.isfinite(value) for value in (production, consumption, self_consumption)):
+			return
+		self_consumption_ratio = min(100, self_consumption / production * 100) if production > 0 else 0
+		self_sufficiency_ratio = min(100, self_consumption / consumption * 100) if consumption > 0 else 0
+		self.UpdateDevice(36, 0, round(self_consumption_ratio, 1))
+		self.UpdateDevice(37, 0, round(self_sufficiency_ratio, 1))
 
 	def readBatteryPower(self):
 		# Battery telemetry is optional; failed register reads must not stop PV polling.
@@ -653,39 +732,36 @@ class BasePlugin:
 		# Sum available daily history; gaps are permitted | Meglévő napi előzmények összeadása, hiányzó napok megengedettek
 		try:
 			idx = Devices[1].ID
-			payload = DomoticzAPI("type=command&param=graph&sensor=counter&range=year&idx=" + str(idx))
+			now = datetime.now().date()
+			payload = DomoticzAPI("type=command&param=graph&sensor=counter&range=year&actyear={}&idx={}".format(now.year, idx))
 			if payload is None:
 				return
-			now = datetime.now().date()
 			totals = {"month": 0.0, "year": 0.0}
-			today_seen = False
 			for entry in payload.get("result", []):
 				try:
 					day = datetime.strptime(str(entry["d"])[:10], "%Y-%m-%d").date()
 					if day.year != now.year or day > now:
 						continue
 					# The counter graph's daily v is already in kWh.
-					value = float(str(entry["v"]).replace(",", "."))
+					value = float(str(entry["v"] if "v" in entry else entry["v1"]).replace(",", "."))
 					if not math.isfinite(value) or value < 0:
 						continue
 					totals["year"] += value
 					if day.month == now.month:
 						totals["month"] += value
-					if day == now:
-						today_seen = True
 				except (KeyError, ValueError, TypeError):
 					continue
-			if not today_seen:
-				today = max(0.0, self.inverter_data["daily"])
-				totals["month"] += today
-				totals["year"] += today
 			self.UpdateDevice(42, 0, round(totals["month"], 3))
 			self.UpdateDevice(43, 0, round(totals["year"], 3))
+			self.period_date = now
 		except Exception as exc:
 			Domoticz.Debug(bilingual("Production history unavailable: ", "Termelési előzmények nem elérhetők: ") + str(exc))
 
 	def findInverter(self):
 		if self.inverter_info_ready:
+			for unit in (23, 24, 25):
+				if unit in Devices:
+					self.UpdateDevice(unit, Devices[unit].nValue, Devices[unit].sValue)
 			return
 		try:
 			async def read_info():
@@ -721,7 +797,7 @@ class BasePlugin:
 		"""Read measurement data independently of alarm registers.
 
 		A huawei-solar 2.x batch_update combines nearby register ranges,
-		including gaps. Asking for all 26 values in one batch can create
+		including gaps. Asking for all values in one batch can create
 		FC03(32008,12), spanning the non-universally-readable 32011..32015
 		addresses. Split those batches so a rejected alarm block does not
 		suppress valid production and energy readings.
@@ -783,6 +859,52 @@ class BasePlugin:
 		readings.update(alarm_readings)
 		return readings, alarms_complete
 
+	def isNight(self):
+		# A measured standby from this night is required | Az adott éjszakához tartozó mért készenlét szükséges
+		if self.standby_blocked or 26 not in Devices:
+			return None
+		match = re.fullmatch(r"Standby: no irradiation \| Nincs besugárzás \[([^]]+)\]", Devices[26].sValue)
+		if not match:
+			return None
+		try:
+			observed = datetime.fromisoformat(match.group(1))
+			data = DomoticzAPI("type=command&param=getSunRiseSet")
+			if not data:
+				return None
+			now = datetime.now()
+			sunrise = datetime.strptime(data["Sunrise"], "%H:%M").time()
+			sunset = datetime.strptime(data["Sunset"], "%H:%M").time()
+			if not sunrise < sunset or sunrise <= now.time() < sunset:
+				return None
+			start = datetime.combine(now.date(), sunset)
+			if now.time() < sunrise:
+				start -= timedelta(days=1)
+			# Accept standby shortly before sunset; never extend to a second night without a measurement.
+			# Napnyugta előtti készenlét is elfogadható; mérés nélkül nem vihető át a következő éjszakára.
+			if start - timedelta(hours=1) <= observed <= now:
+				return observed
+		except (KeyError, ValueError, TypeError):
+			pass
+		return None
+
+	def inverterUnavailable(self, observed):
+		# Domoticz calculates energy from power | A Domoticz számolja az energiát a teljesítményből
+		if observed is None:
+			return
+		self.UpdateDevice(1, 0, "0;0")
+		for unit in (5, 7, 12, 13, 14, 17, 18):
+			self.UpdateDevice(unit, 0, 0)
+		# Preserve last known values, including the original standby timestamp | Az utolsó értékek és a készenlét eredeti időpontjának megőrzése
+		for unit in (4, 8, 9, 10, 11, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27):
+			if unit in Devices:
+				self.UpdateDevice(unit, Devices[unit].nValue, Devices[unit].sValue)
+		today = datetime.now().date()
+		self.inverter_data = {"power": 0}
+		self.period_counter += 1
+		if self.period_date != today or self.period_counter % max(1, 600 // self.data_refresh_interval) == 0:
+			self.updateProductionPeriods()
+		self.calculateEnergy()
+
 	def onHeartbeat(self):
 		if not self.ready:
 			return
@@ -793,28 +915,29 @@ class BasePlugin:
 			self.heartbeat_counter = 0
 
 			self.inverter_data = {}
-			self.meter_data = {}
 			self.readP1Meter()
+			night = self.isNight()
 			if self.bridge is None:
-				Domoticz.Error(bilingual('Inverter connection is not established. Trying to reconnect...', "Nincs kapcsolat az inverterrel. Újracsatlakozási kísérlet..."))
-				self.bridge = self._connectInverter()
-				if self.bridge:
-					Domoticz.Log(bilingual('Reconnected successfully.', "Sikeres újracsatlakozás."))
-					# NEM TÉRHETÜNK VISSZA, HA SIKERES A RECONNECT, AZONNAL LE KELL KÉRDEZNI!
-				else:
-					if self.meter_data:
-						self._mark_timeout(range(34, 40), True)
-					return # Visszatér, ha a reconnect sem sikerült
+				self.bridge = self._connectInverter(night)
+				if self.bridge is None:
+					if self.standby_connection_failure:
+						self.inverterUnavailable(night)
+					return
+			if getattr(getattr(self.bridge, "battery_type", None), "name", "") not in ("", "NONE"):
+				night = None
+				self.standby_blocked = True
 
 			# The alarm block 32008..32010 is physically separate from PV
 			# 32016..32019; never allow batch_update to merge over the gap.
+			polling = True
 			try:
 				Domoticz.Debug(bilingual('Data fetch started (measurement and alarm groups)...', "Adatlekérdezés elindult (mérési és riasztási csoportok)..."))
 				result, alarms_complete = self._run_async_task(
 					self._poll_measurements_and_alarms(),
 					"Data polling",
-					timeout=self.POLL_TIMEOUT,
+					timeout=self.POLL_TIMEOUT, log_errors=False,
 				)
+				polling = False
 				Domoticz.Debug(bilingual('Data fetch successful. Alarm status: ' + ('complete' if alarms_complete else 'unavailable/incomplete'), "Sikeres adatlekérdezés. Riasztási állapot: " + ("teljes" if alarms_complete else "nem elérhető/hiányos")))
 
 				# --- ADATOK KINYERÉSE ÉS FRISSÍTÉSE (RÖVIDÍTVE) ---
@@ -856,8 +979,8 @@ class BasePlugin:
 					alert_svalue = (
 						bilingual(f"Alarm status unavailable/incomplete; Fault code:{fault_code}", f"Riasztási állapot nem elérhető/hiányos; Hibakód:{fault_code}")
 					)
-				accumulated_yield_energy = (result['accumulated_yield_energy'].value*1000)
-				daily_yield_energy = (result['daily_yield_energy'].value*1000)
+				if not all(math.isfinite(float(value)) for value in (active_power, input_power)):
+					raise ValueError("Invalid production data | Érvénytelen termelési adat")
 
 				# --- ESZKÖZ FRISSÍTÉS ---
 				self.UpdateDevice(15, 0, str(pv_01_voltage))
@@ -871,35 +994,41 @@ class BasePlugin:
 				self.UpdateDevice(12, 0, str(phase_A_current))
 				self.UpdateDevice(13, 0, str(phase_B_current))
 				self.UpdateDevice(14, 0, str(phase_C_current))
-				self.UpdateDevice(6, 0, str(active_power))
 				self.UpdateDevice(7, 0, str(reactive_power))
-				self.UpdateDevice(1, 0, str(active_power)+";"+str(accumulated_yield_energy))
-				self.UpdateDevice(2, 0, f"0;{str(daily_yield_energy)}")
-				self.UpdateDevice(3, 0, str(accumulated_yield_energy))
+				self.UpdateDevice(1, 0, "{};0".format(max(0, float(active_power))))
 				self.UpdateDevice(8, 0, str(efficiency))
 				self.UpdateDevice(4, 0, str(internal_temperature))
 				self.UpdateDevice(19, 0, str(anti_reverse_module_1_temp))
 				self.UpdateDevice(20, 0, str(inv_module_a_temp))
 				self.UpdateDevice(21, 0, str(inv_module_b_temp))
 				self.UpdateDevice(22, 0, str(inv_module_c_temp))
-				self.UpdateDevice(26, 0, str(device_status))
 
 				if alarms_complete and fault_code == 0 and not any((alarm_1, alarm_2, alarm_3)):
 					alert_svalue = bilingual('Error code and alarm free status', 'Hibakód- és riasztásmentes állapot')
 				self.UpdateDevice(27, 0, alert_svalue)
-				self.inverter_data = {"power": float(active_power), "daily": float(daily_yield_energy) / 1000}
+				self.inverter_data = {"power": float(active_power)}
+				self.readBatteryPower()
+				# Record a measured, battery-free standby. The timestamp is retained across restarts.
+				# Mért, akkumulátor nélküli készenlét rögzítése; az időpont újraindításkor is megmarad.
+				status = str(device_status)
+				if status.lower() == "standby: no irradiation" and fault_code == 0 and abs(float(active_power)) <= 1 and abs(float(input_power)) <= 1 and getattr(getattr(self.bridge, "battery_type", None), "name", "") == "NONE" and (not self.battery_supported or (self.battery_power is not None and abs(self.battery_power) <= 1)):
+					status = "Standby: no irradiation | Nincs besugárzás [" + datetime.now().isoformat(timespec="seconds") + "]"
+				self.UpdateDevice(26, 0, status)
+				self.standby_blocked = False
 				self.findInverter()
 				self.period_counter += 1
-				if self.period_counter == 1 or self.period_counter % max(1, 600 // self.data_refresh_interval) == 0:
+				if self.period_date != datetime.now().date() or self.period_counter % max(1, 600 // self.data_refresh_interval) == 0:
 					self.updateProductionPeriods()
-				self.readBatteryPower()
 				if self.meter_data:
 					self.calculateEnergy()
 
 
 			except Exception as e:
-				if self.meter_data:
-					self._mark_timeout(range(34, 40), True)
+				if polling and night is not None and isinstance(e, (OSError, asyncio.TimeoutError, ConnectionException, ConnectionInterruptedException)) and self.isNight() is not None:
+					self._closeConnection()
+					self.inverterUnavailable(night)
+					return
+				self.standby_blocked = True
 				Domoticz.Error(bilingual(f'Data fetch failed: {type(e).__name__}: {e!r}', f"Adatlekérdezési hiba: {type(e).__name__}: {e!r}"))
 				Domoticz.Log(bilingual('Closing connection and attempting to reconnect on next heartbeat...', "Kapcsolat lezárása; újracsatlakozás a következő időzített visszahíváskor..."))
 				self._closeConnection()
@@ -932,17 +1061,22 @@ class BasePlugin:
 				Domoticz.Error(bilingual(f'Partial Modbus cleanup failed: {type(cleanup_exc).__name__}: {cleanup_exc!r}', f"A részleges Modbus kapcsolat lezárása sikertelen: {type(cleanup_exc).__name__}: {cleanup_exc!r}"))
 			raise
 
-	def _connectInverter(self):
-		Domoticz.Log(bilingual('Connecting inverter (same loop, cleanup on init error)', "Kapcsolódás az inverterhez (azonos eseményhurok, takarítás inicializálási hiba esetén)"))
+	def _connectInverter(self, night=None):
+		self.standby_connection_failure = False
+		Domoticz.Debug(bilingual('Connecting inverter (same loop, cleanup on init error)', "Kapcsolódás az inverterhez (azonos eseményhurok, takarítás inicializálási hiba esetén)"))
 		try:
 			bridge = self._run_async_task(
 				self._create_bridge_safely(),
 				"Inverter connection",
-				timeout=self.CONNECT_TIMEOUT,
+				timeout=self.CONNECT_TIMEOUT, log_errors=False,
 			)
 			Domoticz.Log(bilingual('Inverter connected successfully', "Sikeres inverterkapcsolat"))
 			return bridge
 		except Exception as e:
+			if night is not None and isinstance(e, (OSError, asyncio.TimeoutError, ConnectionException, ConnectionInterruptedException)) and self.isNight() is not None:
+				self.standby_connection_failure = True
+				return None
+			self.standby_blocked = True
 			Domoticz.Error(bilingual(f'Inverter connection failed: {type(e).__name__}: {e!r}. Will retry on the next refresh interval.', f"Az inverterhez kapcsolódás sikertelen: {type(e).__name__}: {e!r}. Újrapróbálkozás a következő frissítéskor."))
 			return None
 
@@ -990,6 +1124,10 @@ def onHeartbeat():
 	global _plugin
 	_plugin.onHeartbeat()
 
+def onConnect(Connection, Status, Description):
+	global _plugin
+	_plugin.onConnect(Connection, Status, Description)
+
 
 # Plugin utility functions | Plugin segédfüggvények
 
@@ -999,7 +1137,7 @@ def DomoticzAPI(APICall):
 		port = int(Parameters.get("Port", "8080"))
 		if not host or any(c in host for c in "/?#@") or not 1 <= port <= 65535:
 			raise ValueError(bilingual('Invalid Domoticz API address', 'Érvénytelen Domoticz API-cím'))
-		url = "http://{}:{}/json.htm?{}".format(host, port, parse.quote(APICall, safe="&="))
+		url = "http://{}:{}/json.htm?{}".format(host, port, parse.urlencode(APICall) if isinstance(APICall, dict) else parse.quote(APICall, safe="&="))
 		req = request.Request(url)
 		username = Parameters.get("Username", "")
 		if username:
