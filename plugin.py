@@ -768,7 +768,7 @@ class BasePlugin:
 				return await self.bridge.batch_update([rn.MODEL_NAME, rn.SERIAL_NUMBER, rn.RATED_POWER])
 			info = self._run_async_task(read_info(), "Inverter identification", timeout=10)
 			for unit, register in ((23, rn.MODEL_NAME), (24, rn.SERIAL_NUMBER), (25, rn.RATED_POWER)):
-				self.UpdateDevice(unit, 0, info[register].value)
+				self.UpdateDevice(unit, 0, str(info[register].value).replace("\x00", "").strip())
 			self.inverter_info_ready = True
 		except Exception as exc:
 			Domoticz.Debug(bilingual('Inverter identification failed: ' + str(exc), "Az inverter azonosítása sikertelen: " + str(exc)))
