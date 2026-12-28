@@ -2,6 +2,7 @@
 
 [English](#english) | [Magyar](#magyar)
 
+![Version](https://img.shields.io/badge/Version-1.3.0-blue)
 ![Platform](https://img.shields.io/badge/Platform-Domoticz-blue)
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-supported-blue)
 ![Python](https://img.shields.io/badge/Python-3-green)
@@ -12,6 +13,8 @@
 <a id="english"></a>
 
 ## English
+
+**Version 1.3.0 – 2026-12-28**
 
 Huawei Inverter Extended is a Python plugin for Domoticz that provides local monitoring of Huawei SUN2000 solar inverters using Modbus TCP communication.
 
@@ -35,7 +38,8 @@ In addition to inverter monitoring, the plugin supports external P1 smart meters
 - Automatic inverter identification
 - Instantaneous solar production
 - Daily, monthly and annual energy production
-- Cumulative energy production
+- Automatic cumulative energy counting by Domoticz
+- Optional historical daily production import from FusionSolar ZIP/XLSX reports
 - Single-phase and three-phase inverter monitoring
 - Individual phase voltage and current measurements
 - PV1 and PV2 voltage and current monitoring
@@ -44,39 +48,36 @@ In addition to inverter monitoring, the plugin supports external P1 smart meters
 - Inverter efficiency
 - Internal temperature monitoring
 - Inverter operating status and alarms
-- Huawei Smart Power Sensor integration
 - Optional external Domoticz P1 smart meter integration
 - HomeWizard P1 and ADA P1 compatibility
 - Multiple inverter support
 - Manufacturer-independent energy monitoring
-- Grid import and export monitoring
-- Instantaneous household consumption
-- Instantaneous solar self-consumption
+- P1-based grid import and export readings for energy balance calculations
 - Self-consumption ratio
 - Self-sufficiency ratio
-- Automatic creation of 43 Domoticz devices
-- Improved handling of unsupported measurement points
+- Automatic creation of 28 Domoticz devices
+- Improved handling of unsupported measurement points and confirmed nighttime standby
 - Multilingual support with 17 languages
 - Configurable data refresh interval
 
-### Operation without a Huawei Smart Power Sensor
+### Optional external P1 meter – no manufacturer-specific meter integration
 
-A dedicated Huawei Smart Power Sensor is not required for basic inverter monitoring.
+Version 1.3.0 uses the same manufacturer-independent approach as the other Szélessáv inverter plugins. The Huawei inverter supplies its own production and diagnostic measurements; an existing Domoticz P1 meter supplies grid import and export power.
 
-For complete energy balance calculations, the plugin can use either a compatible Huawei Smart Power Sensor or an existing bidirectional P1 smart meter integrated into Domoticz.
+Direct Huawei Smart Power Sensor polling and fallback to a manufacturer-specific meter have been removed. The inverter can be monitored without any P1 meter.
 
-| Feature | Inverter only | Huawei meter | External P1 |
-|---|---|---|---|
-| Solar production | Yes | Yes | Yes |
-| Electrical measurements | Yes | Yes | Yes |
-| MPPT monitoring | Yes | Yes | Yes |
-| Inverter diagnostics | Yes | Yes | Yes |
-| Grid import | No | Yes | Yes |
-| Grid export | No | Yes | Yes |
-| Household consumption | No | Yes | Yes |
-| Solar self-consumption | No | Yes | Yes |
-| Self-consumption ratio | No | Yes | Yes |
-| Self-sufficiency ratio | No | Yes | Yes |
+| Feature | Inverter only | Inverter + external P1 |
+|---|---|---|
+| Solar production and cumulative energy | Yes | Yes |
+| Electrical measurements and diagnostics | Yes | Yes |
+| Daily, monthly and yearly production | Yes | Yes |
+| Historical production import | Yes | Yes |
+| Self-consumption ratio | 0% placeholder | Calculated |
+| Self-sufficiency ratio | 0% placeholder | Calculated |
+
+Grid import, grid export, household consumption and locally used solar power are inputs or intermediate values for the percentage calculations, not additional devices created by this plugin. The external meter retains its own grid measurement devices.
+
+If no P1 meter is configured, including when only additional inverters are listed, the two ratios are updated to 0%. This is a placeholder for an unused function, not a measured energy balance. Invalid configured external data is logged and the previous ratio values are retained; independent inverter polling continues.
 
 ### Multiple inverter support
 
@@ -103,11 +104,11 @@ The Huawei inverter's own production devices and historical records remain indep
 Compatible integrations include:
 
 - HomeWizard Wi-Fi P1 Meter
-- HomeWizard P1 Extended
+- HomeWizard Wi-Fi P1 Meter Extended
 - ADA P1 Meter
 - Other compatible Domoticz bidirectional electricity meters
 
-The plugin retrieves measurement data directly through the Domoticz JSON API.
+The plugin retrieves measurement data through the Domoticz JSON API (`getdevices&rid=IDX`). A P1 device must expose `Usage`, `UsageDeliv`, `Counter` and `CounterDeliv`. An additional inverter must expose `Usage` and `CounterToday` or `Counter`, without either delivery field. Only one bidirectional P1 meter may be configured. Power is normalized to watts.
 
 No modifications to the existing P1 integration are required.
 
@@ -148,44 +149,88 @@ Division by zero is handled automatically, resulting in a displayed value of 0%.
 | Self-consumption ratio | 40% |
 | Self-sufficiency ratio | 100% |
 
-These calculations represent instantaneous operating conditions and are primarily intended for systems without battery energy storage.
+These calculations represent instantaneous operating conditions in systems without active battery charging or discharging. If active battery power is detected or a supported battery reading is unavailable, the ratios are not recalculated. The ratios are limited to 0–100%.
 
-### Monthly and annual production
+### Daily, monthly and annual production
 
-The plugin provides separate devices for:
+The main production device (Unit 1, Energy Meter) uses the Domoticz automatic energy counting mode (`EnergyMeterMode=1`). The plugin sends the inverter's own instantaneous AC power; Domoticz calculates its cumulative energy and daily production. Additional inverter production is never added to this device.
 
-- Daily energy production
-- Monthly energy production
-- Annual energy production
-- Cumulative energy production
+Monthly Energy (Unit 42) and Yearly Energy (Unit 43) sum the available daily production history of Unit 1. Complete history for every day is not required. Missing historical days can be filled from FusionSolar reports. Existing counters are not reset by ordinary plugin restarts.
 
-Monthly and annual calculations use the historical measurement data available in Domoticz.
+### FusionSolar historical production import
 
-Complete historical records for every day of the current month or year are not required.
+> [!IMPORTANT]
+> **Domoticz 2025.2 or newer is recommended as the minimum version for historical data import.** Domoticz 2023.2 has a historical API bug that can overwrite the live value of an automatic kWh counter. The corresponding historical write path is corrected in the 2025.2 and 2026.4 source code. End-to-end import validation on these newer versions is still pending. Do not enable import on 2023.2; normal monitoring does not require the import function.
 
-If historical data is incomplete, the calculated production may be lower than the actual energy generated during the selected period.
+The optional import fills missing, completed daily production records of the Huawei inverter via the Domoticz JSON API, without direct SQLite access or extra Python packages.
 
-Existing cumulative energy counters are preserved when the plugin is restarted.
+#### Preparing and importing reports
+
+1. Export daily inverter production reports from Huawei FusionSolar in XLSX format, or download a ZIP containing XLSX reports. Use reports for **this inverter only**, not the combined production of multiple inverters.
+2. Start the plugin once to create the `import` directory, or create it inside the plugin directory yourself.
+3. Copy the XLSX or ZIP files into that directory. Files inside ZIP archives are read directly, without manual extraction.
+4. In **Setup → Hardware**, select the Huawei plugin and set **Data import / Adatimport** to **Yes / Igen**. Save the settings to restart the plugin.
+5. The plugin reads the files before normal polling, checks the existing daily history in Domoticz, skips dates that already have a record (including zero values), and inserts only missing completed days. The current day and future dates are skipped.
+6. On success, the plugin attempts to reset the import setting to **No / Nem** automatically. Check the Domoticz log and the Unit 1 historical graph. If the setting remains enabled, turn it off manually.
+
+The supported daily report headers are:
+
+| English | Hungarian |
+|---|---|
+| Statistical time | Statisztikai idő |
+| Inverter yield (kWh) | Inverter hozama (kWh) |
+| Total yield (kWh) | Teljes hozam (kWh) |
+
+Dates must be in YYYY-MM-DD format. English and Hungarian report headers are recognized. Identical duplicate records are consolidated; conflicting source records are rejected. Only the first XLSX worksheet is processed. Re-running the import skips existing history; source files are not deleted.
+
+Example plugin folder:
+
+```text
+Domoticz-Huawei-Inverter-Extended/
+├── plugin.py
+├── requirements.txt
+├── huawei_translate_en.json
+├── huawei_translate_hu.json
+└── import/
+    ├── production-2024.zip
+    └── production-2025.xlsx
+```
+
+Import affects Unit 1 production history only. It does not reconstruct historical P1 data, instantaneous measurements, or historical self-consumption and self-sufficiency percentages. Monthly and yearly totals use available daily records on subsequent normal refresh cycles. Back up the Domoticz database before the first import and verify both the daily records and the live automatic counter after importing; importing daily records is not a guarantee of matching the inverter's lifetime counter.
 
 ### Automatic device management
 
-All measurement devices are automatically created when the plugin starts.
+All 28 devices are created at startup if missing. New numeric devices start at zero and text devices at "-". Existing devices are not reinitialized on normal restarts.
 
 ![Huawei Inverter Extended Domoticz Devices](docs/devices.png)
 
-Confirmed unsupported measurement points, including unused phases and PV inputs, are updated with zero values without unnecessary timeout warnings.
+| Unit | Device |
+|---|---|
+| 1 | Energy Meter – AC power and automatically counted energy |
+| 4 | Internal temperature |
+| 5 | DC input power |
+| 7 | Reactive power |
+| 8 | Inverter efficiency |
+| 9–11 | L1–L3 voltage |
+| 12–14 | L1–L3 current |
+| 15–16 | PV1–PV2 voltage |
+| 17–18 | PV1–PV2 current |
+| 19 | Anti-reverse module temperature |
+| 20–22 | Inverter L1–L3 module temperature |
+| 23–25 | Inverter model, serial number, rated power |
+| 26–27 | Device status, alert |
+| 36–37 | Self-consumption ratio, self-sufficiency ratio |
+| 42–43 | Monthly Energy, Yearly Energy |
 
-Missing optional meter data does not prevent independent inverter monitoring and does not generate unnecessary timeout warnings.
+The main energy meter and both percentage devices are marked as favorites when created. Unsupported numeric registers confirmed by the inverter and unused phases are handled with zero values. Successful device updates clear timeout status; actual communication errors do not generate artificial zero measurements. Disabled devices are not automatically reactivated.
 
-If optional measurement data is unavailable, existing measurement values are preserved.
+### Nighttime standby
 
-Actual inverter communication failures continue to be reported.
-
-Devices manually disabled by the user are not automatically reactivated.
+If the inverter has reported a confirmed battery-free standby state with no irradiation and is subsequently inaccessible during that same night, instantaneous solar production and relevant power/current values are set to zero, while other measurements and the cumulative counter are preserved. The external P1 meter continues to be queried independently, and additional inverter production is considered when a valid balance can be calculated. Daytime communication failures and unconfirmed nighttime failures are not treated as normal standby.
 
 ### Requirements
 
-- Domoticz with Python plugin support
+- Domoticz with Python plugin support; 2025.2 or newer recommended for historical import
 - Compatible Huawei SUN2000 solar inverter
 - Enabled local Modbus TCP communication
 - Local network access to the inverter or communication module
@@ -325,6 +370,8 @@ A static DHCP lease or a permanent local IP address is recommended.
 
 ![Huawei Inverter Extended Hardware Configuration](docs/hardware.png)
 
+Screenshots may show an earlier plugin version; the current configuration is listed below.
+
 | Parameter | Description | Default |
 |---|---|---|
 | Domoticz IP Address | Domoticz server IP address | 127.0.0.1 |
@@ -332,9 +379,9 @@ A static DHCP lease or a permanent local IP address is recommended.
 | Domoticz Username | Optional API username | Empty |
 | Domoticz Password | Optional API password | Empty |
 | Inverter IP Address | Huawei inverter or communication module IP address | Required |
-| Modbus TCP Port | Inverter Modbus TCP port | 502 |
+| Modbus TCP Port, Slave ID | Modbus port and slave identifier, separated by a comma | 502,1 |
 | P1 or additional inverter IDX(s), comma-separated | External P1 meter and additional inverter device identifiers | Empty |
-| Modbus Slave ID | Inverter Modbus device identifier | 1 |
+| Data import / Adatimport | Import missing daily production records at startup | No / Nem |
 | Update cycle minutes | Data refresh interval in minutes | 1 |
 | Logging Level | Logging verbosity | Normal |
 
@@ -344,7 +391,8 @@ Enter the corresponding Domoticz device IDX identifiers separated by commas.
 
 | Example | Description |
 |---|---|
-| Empty | Huawei inverter with optional native Huawei meter |
+| Empty | Huawei inverter only, no P1 |
+| 433 | Additional inverter only, no P1 |
 | 376 | External P1 smart meter |
 | 376,433 | P1 meter and one additional inverter |
 | 376,433,520 | P1 meter and two additional inverters |
@@ -390,9 +438,16 @@ On OpenWrt:
 
 Creating a backup of the Domoticz database before updating is recommended.
 
+#### Upgrading from an earlier plugin version to 1.3.0
+
+- Check the new combined Modbus TCP Port, Slave ID field (for example 502,1) and leave Data import set to No until needed.
+- The separate daily/total production and redundant meter/consumption devices are no longer created. Old devices with Units 2, 3, 6, 28–35 and 38–41 may remain after upgrading; remove them manually only if no longer needed.
+- Unit 1 now requires automatic energy counting mode (EnergyMeterMode=1). An existing manually counted device is not automatically converted; check its calculation mode before starting the new version. If you choose to recreate the device, deleting the old device also deletes its associated history. Back it up first.
+- Historical import is optional. Do not use it to bypass the migration of an existing production device.
+
 ### Supported languages
 
-The plugin supports automatic language selection based on the Domoticz language settings.
+The supplied translation package contains 17 languages. Language selection follows the Domoticz language code; English is the fallback. Actual availability also depends on the language settings exposed by Domoticz.
 
 | Language | Code |
 |---|---|
@@ -406,12 +461,15 @@ The plugin supports automatic language selection based on the Domoticz language 
 | Portuguese | pt |
 | Polish | pl |
 | Czech | cs |
-| Slovak | sk |
-| Romanian | ro |
+| Danish | da |
+| Finnish | fi |
+| Japanese | ja |
+| Norwegian | no |
+| Russian | ru |
+| Swedish | sv |
+| Chinese | zh |
 
-English is used as the fallback language.
-
-Translation files are stored in the plugin directory.
+Translation files are stored in the plugin directory as `huawei_translate_<code>.json`. If the Czech translation from the older ZIP is named `huawei_translate_cz.json`, rename it to `huawei_translate_cs.json` to match the Domoticz language code. Untranslated keys use their English names.
 
 ### Smart home integration
 
@@ -432,13 +490,13 @@ The plugin provides monitoring and measurement data. Automatic equipment control
 - Complete energy balance calculations require a compatible grid electricity meter.
 - All included inverters and the grid meter must belong to the same electrical measurement boundary.
 - Self-consumption and self-sufficiency calculations are primarily intended for systems without battery storage.
-- Battery charging and discharging must be considered separately for accurate energy balance calculations.
+- Active battery charging or discharging is excluded from ratio updates; no battery-specific energy balance is provided.
 - Separately metered electrical circuits are not automatically included.
 - Different measurement refresh intervals may cause temporary calculation discrepancies.
 - Unsupported measurement points may display zero values.
-- Unavailable optional meter data may result in previous or initial values being displayed.
-- A device without a timeout warning does not necessarily indicate that fresh optional meter data is available.
-- Changing the electricity meter data source may affect cumulative energy records.
+- Without P1, the ratio devices display zero placeholders; an invalid configured external device leaves the previous ratios unchanged.
+- Timeout is handled by Domoticz; successful updates clear it. A ratio without timeout does not necessarily represent a fresh measurement.
+- External P1 and additional inverter devices do not change the Huawei production counter.
 - Monthly and annual production values depend on available historical data.
 - Compatibility may vary depending on the Huawei inverter model, firmware version and communication module.
 
@@ -490,6 +548,8 @@ This plugin is an independent community development and is not an official Huawe
 
 ## Magyar
 
+**1.3.0 verzió – 2026. december 28.**
+
 A Huawei Inverter Extended egy Python-plugin a Domoticz otthonautomatizálási rendszerhez, amely lehetővé teszi a Huawei SUN2000 napelemes inverterek helyi monitorozását Modbus TCP kommunikáción keresztül.
 
 A plugin a Szélessáv Közhasznú Alapítvány Szélessáv Okos Otthon projektjének része.
@@ -512,7 +572,8 @@ Az inverter monitorozása mellett a plugin támogatja a külső P1 okosmérők i
 - Automatikus inverterazonosítás
 - Pillanatnyi napelemes termelés
 - Napi, havi és éves energiatermelés
-- Kumulált energiatermelés
+- Automatikus kumulált energiaszámlálás a Domoticz segítségével
+- Opcionális napi termelési előzményimport FusionSolar ZIP/XLSX jelentésekből
 - Egy- és háromfázisú inverterek monitorozása
 - Fázisonkénti feszültség- és áramerősségmérés
 - PV1 és PV2 feszültség- és áramerősségmérés
@@ -521,39 +582,36 @@ Az inverter monitorozása mellett a plugin támogatja a külső P1 okosmérők i
 - Inverter hatásfoka
 - Belső hőmérséklet monitorozása
 - Inverter üzemállapota és riasztásai
-- Huawei Smart Power Sensor integráció
 - Opcionális külső Domoticz P1 okosmérő támogatása
 - HomeWizard P1 és ADA P1 kompatibilitás
 - Több inverter támogatása
 - Gyártófüggetlen energiamonitorozás
-- Hálózati vételezés és visszatáplálás
-- Pillanatnyi háztartási fogyasztás
-- Pillanatnyi saját napelemes energiafelhasználás
+- P1-alapú hálózati vételezési és visszatáplálási adatok az energiamérleghez
 - Saját felhasználási arány
 - Önellátottsági arány
-- 43 automatikusan létrehozott Domoticz-eszköz
-- Nem támogatott mérési pontok továbbfejlesztett kezelése
-- Többnyelvű támogatás, 12 nyelven
+- 28 automatikusan létrehozott Domoticz-eszköz
+- Nem támogatott mérési pontok és igazolt éjszakai készenlét kezelése
+- Többnyelvű támogatás, 17 fordítási fájllal
 - Beállítható adatfrissítési időköz
 
-### Működés Huawei Smart Power Sensor nélkül
+### Opcionális külső P1 mérő – gyártóspecifikus mérő nélkül
 
-Az inverter alapvető monitorozásához nincs szükség külön Huawei Smart Power Sensor fogyasztásmérőre.
+Az 1.3.0 verzió a többi Szélessáv inverterpluginhoz hasonló, gyártófüggetlen elven működik: a Huawei inverter a saját termelési és diagnosztikai adatokat, a Domoticz rendszerben már meglévő P1 mérő a hálózati vételezési és visszatáplálási teljesítményt biztosítja.
 
-A teljes energiamérleg meghatározásához a plugin kompatibilis Huawei fogyasztásmérőt vagy a Domoticz rendszerben már rendelkezésre álló kétirányú P1 okosmérőt használhat.
+A Huawei Smart Power Sensor közvetlen lekérdezése és a gyári mérőre történő automatikus visszaállás megszűnt. Az inverter P1 mérő nélkül is monitorozható.
 
-| Funkció | Csak inverter | Huawei mérő | Külső P1 |
-|---|---|---|---|
-| Napelemes termelés | Igen | Igen | Igen |
-| Villamos mérési adatok | Igen | Igen | Igen |
-| MPPT monitorozás | Igen | Igen | Igen |
-| Inverterdiagnosztika | Igen | Igen | Igen |
-| Hálózati vételezés | Nem | Igen | Igen |
-| Hálózati visszatáplálás | Nem | Igen | Igen |
-| Háztartási fogyasztás | Nem | Igen | Igen |
-| Saját napelemes energiafelhasználás | Nem | Igen | Igen |
-| Saját felhasználási arány | Nem | Igen | Igen |
-| Önellátottsági arány | Nem | Igen | Igen |
+| Funkció | Csak inverter | Inverter + külső P1 |
+|---|---|---|
+| Napelemes termelés és kumulált energia | Igen | Igen |
+| Villamos mérési adatok és diagnosztika | Igen | Igen |
+| Napi, havi és éves termelés | Igen | Igen |
+| Termelési előzmények importálása | Igen | Igen |
+| Saját felhasználási arány | 0% helyettesítő érték | Számított |
+| Önellátottsági arány | 0% helyettesítő érték | Számított |
+
+A hálózati vételezés, visszatáplálás, háztartási fogyasztás és a helyben felhasznált napenergia a százalékos számítások bemeneti, illetve köztes értékei, nem külön létrehozott plugineszközök. A külső P1 mérő saját eszközei továbbra is rendelkezésre állnak.
+
+Ha nincs P1 mérő beállítva, akár csak további inverterek szerepelnek a konfigurációban, a két százalékos eszköz 0%-ra frissül. Ez a nem használt funkció helyettesítő értéke, nem ténylegesen mért energiamérleg. Hibás konfigurált külső adatok esetén a plugin naplózza a hibát, megőrzi a korábbi százalékos értékeket, az inverter önálló lekérdezése pedig folytatódik.
 
 ### Több inverter támogatása
 
@@ -580,13 +638,15 @@ A Huawei inverter saját termelési eszközei és történeti adatai függetlene
 Kompatibilis integrációk:
 
 - HomeWizard Wi-Fi P1 Meter
-- HomeWizard P1 Extended
+- HomeWizard Wi-Fi P1 Meter Extended
 - ADA P1 Meter
 - Egyéb kompatibilis kétirányú Domoticz energiamérők
 
 A plugin közvetlenül a Domoticz JSON API-n keresztül olvassa ki a mérési adatokat.
 
 A meglévő P1 integráció módosítása nem szükséges.
+
+A lekérdezés a Domoticz JSON API `getdevices&rid=IDX` parancsával történik. P1 mérőnek a `Usage`, `UsageDeliv`, `Counter` és `CounterDeliv` mezőket tartalmazó eszköz minősül. További inverter esetén `Usage` és `CounterToday` vagy `Counter` szükséges, visszatáplálási mezők nélkül. Egyetlen kétirányú P1 mérő konfigurálható. A teljesítményértékek wattban kerülnek feldolgozásra.
 
 ### Energetikai számítások
 
@@ -625,44 +685,88 @@ A plugin automatikusan kezeli a nullával történő osztást, ilyen esetben a k
 | Saját felhasználási arány | 40% |
 | Önellátottsági arány | 100% |
 
-A számítások a pillanatnyi üzemi állapotot jellemzik, és elsősorban akkumulátoros energiatároló nélküli rendszerekre vonatkoznak.
+A számítások pillanatnyi értékekre vonatkoznak, aktív akkumulátortöltés és -kisütés nélküli működés esetén. Aktív akkumulátoros üzemnél, illetve a támogatott akkumulátormérés hiányában az arányok nem kerülnek újraszámításra. A százalékos értékek 0–100% közé korlátozottak.
 
-### Havi és éves napelemes termelés
+### Napi, havi és éves napelemes termelés
 
-A plugin külön Domoticz-eszközökön jeleníti meg:
+A fő termelési eszköz (Unit 1, Energia mérő) a Domoticz önszámláló üzemmódját használja (`EnergyMeterMode=1`). A plugin az inverter saját pillanatnyi AC teljesítményét adja át, ebből a Domoticz számolja a kumulált energiát és a napi termelést. A további inverterek termelése nem kerül bele ebbe az eszközbe.
 
-- A napi energiatermelést
-- A havi energiatermelést
-- Az éves energiatermelést
-- A kumulált energiatermelést
+A havi (Unit 42) és éves (Unit 43) termelés a Unit 1 eszközhöz rendelkezésre álló napi történeti adatok összege. Nem szükséges minden naphoz előzmény. A hiányzó napok FusionSolar jelentésekből pótolhatók. A plugin normál újraindítása nem nullázza a meglévő számlálót.
 
-A havi és éves termelési számítások a Domoticz rendszerben rendelkezésre álló történeti mérési adatokat használják.
+### FusionSolar termelési előzmények importálása
 
-Nem szükséges, hogy az adott hónap vagy év minden napjához rendelkezésre álljon mérési előzmény.
+> [!IMPORTANT]
+> **A történeti adatimporthoz ajánlott minimális Domoticz-verzió: 2025.2.** A Domoticz 2023.2 történeti API-jának hibája miatt az import felülírhatja az önszámláló kWh-eszköz aktuális értékét. A 2025.2 és 2026.4 forráskódjában ezt az írási hibát már javították. A teljes importfolyamat tesztelése ezeken az újabb verziókon még hátravan. A 2023.2 verzióban ne engedélyezd az importot; a normál monitorozáshoz nincs rá szükség.
 
-Hiányos történeti adatok esetén a számított energiatermelés alacsonyabb lehet az adott időszakban ténylegesen megtermelt energiánál.
+Az opcionális adatimport a Huawei inverter hiányzó, lezárt napi termelési adatait a Domoticz JSON API-n keresztül pótolja, közvetlen SQLite-hozzáférés és további Python-csomag telepítése nélkül.
 
-A plugin újraindításakor a meglévő kumulált energiaszámlálók megmaradnak.
+#### Jelentések előkészítése és importálása
+
+1. A FusionSolar felületen exportáld a napi invertertermelési jelentéseket XLSX formátumban vagy XLSX fájlokat tartalmazó ZIP archívumban. Kizárólag **az adott inverterhez tartozó** jelentéseket használd, ne több inverter összevont termelését.
+2. Indítsd el egyszer a plugint, hogy létrejöjjön az `import` könyvtár, vagy hozd létre kézzel a plugin könyvtárán belül.
+3. Másold ide az XLSX vagy ZIP fájlokat. A ZIP csomagokat nem kell kézzel kicsomagolni.
+4. A **Beállítás → Hardver** felületen válaszd ki a Huawei plugint, majd a **Data import / Adatimport** mezőt állítsd **Yes / Igen** értékre. Mentsd a beállítást, hogy a plugin újrainduljon.
+5. A plugin a normál lekérdezés megkezdése előtt feldolgozza a fájlokat, ellenőrzi a Domoticz történeti adatait, kihagyja azokat a napokat, amelyekhez már van bejegyzés (a nulla értékűeket is), és kizárólag a hiányzó, lezárt napokat importálja. A mai és a jövőbeli napokat kihagyja.
+6. Sikeres feldolgozás után a plugin megpróbálja automatikusan **No / Nem** értékre visszaállítani az importbeállítást. Ellenőrizd a Domoticz naplóját és a Unit 1 történeti grafikonját. Ha az import bekapcsolva maradt, állítsd vissza kézzel.
+
+A támogatott napi jelentésfejlécek:
+
+| Magyar | Angol |
+|---|---|
+| Statisztikai idő | Statistical time |
+| Inverter hozama (kWh) | Inverter yield (kWh) |
+| Teljes hozam (kWh) | Total yield (kWh) |
+
+A dátum formátuma YYYY-MM-DD. A magyar és angol jelentésfejlécek támogatottak. Az azonos ismétlődő adatok összevonásra kerülnek, az egymásnak ellentmondó forrásadatok hibát okoznak. Az XLSX első munkalapja kerül feldolgozásra. Az ismételt import kihagyja a meglévő napokat, a forrásfájlokat nem törli.
+
+Példa a könyvtárszerkezetre:
+
+```text
+Domoticz-Huawei-Inverter-Extended/
+├── plugin.py
+├── requirements.txt
+├── huawei_translate_en.json
+├── huawei_translate_hu.json
+└── import/
+    ├── termeles-2024.zip
+    └── termeles-2025.xlsx
+```
+
+Az import a Unit 1 termelési előzményeit tölti fel. Nem rekonstruálja a P1 előzményeket, a pillanatnyi mérési adatokat vagy a két százalékos eszköz történeti értékeit. A havi és éves termelés a következő normál frissítési ciklusokban a rendelkezésre álló napi adatokból számolódik. Az első import előtt készíts biztonsági másolatot a Domoticz adatbázisáról, utána ellenőrizd a napi előzményeket és az önszámláló aktuális értékét is. A napi előzmények importja önmagában nem garantálja az inverter gyári élettartam-számlálójával való egyezést.
 
 ### Automatikus eszközkezelés
 
-A plugin induláskor automatikusan létrehozza az összes mérési eszközt.
+Induláskor mind a 28 eszköz létrejön, ha még nem létezik. Az új numerikus eszközök kezdőértéke nulla, a szövegeseké „-”. A már meglévő eszközök normál újraindításkor nem inicializálódnak újra.
 
 ![Huawei Inverter Extended Domoticz eszközök](docs/devices.png)
 
-A bizonyítottan nem támogatott mérési pontokat, például a nem használt fázisokat és PV bemeneteket nulla értékkel frissíti, felesleges időtúllépési figyelmeztetések nélkül.
+| Unit | Eszköz |
+|---|---|
+| 1 | Energia mérő – AC teljesítmény és automatikusan számlált energia |
+| 4 | Belső hőmérséklet |
+| 5 | DC bemeneti teljesítmény |
+| 7 | Meddő teljesítmény |
+| 8 | Inverter hatásfoka |
+| 9–11 | L1–L3 feszültség |
+| 12–14 | L1–L3 áramerősség |
+| 15–16 | PV1–PV2 feszültség |
+| 17–18 | PV1–PV2 áramerősség |
+| 19 | Visszatáplálás-gátló modul hőmérséklete |
+| 20–22 | Inverter L1–L3 modul hőmérséklete |
+| 23–25 | Inverter típusa, sorozatszáma, névleges teljesítménye |
+| 26–27 | Eszközállapot, riasztás |
+| 36–37 | Saját felhasználási arány, önellátottsági arány |
+| 42–43 | Havi és éves energia |
 
-Az opcionális fogyasztásmérő adatainak hiánya nem akadályozza az inverter önálló monitorozását, és nem eredményez felesleges időtúllépési figyelmeztetéseket.
+A fő energiamérő és a két százalékos eszköz létrehozáskor kedvencnek lesz jelölve. A bizonyítottan nem támogatott numerikus regiszterek és nem használt fázisok nulla értékkel kezelhetők. Sikeres frissítéskor az időtúllépési állapot törlődik, tényleges kommunikációs hiba esetén nem kerül mesterséges nulla mérési adat az eszközökre. A deaktivált eszközöket a plugin nem aktiválja automatikusan újra.
 
-Hiányzó opcionális mérési adatok esetén a meglévő mérési értékek megmaradnak.
+### Éjszakai készenléti működés
 
-A tényleges inverter-kommunikációs hibák jelzése megmarad.
-
-A felhasználó által deaktivált eszközöket a plugin nem aktiválja automatikusan újra.
+Ha az inverter igazolt, besugárzás nélküli, akkumulátormentes készenléti állapotot jelzett, majd ugyanazon az éjszakán elérhetetlenné válik, a pillanatnyi napelemes termelés és az érintett teljesítmény- és áramértékek nullára frissülnek, a többi mérés és a kumulált számláló megmarad. A külső P1 mérő lekérdezése ettől függetlenül folytatódik, és érvényes energiamérleg esetén a további inverterek termelése is figyelembe vehető. A nappali kommunikációs hiba és a nem igazolt éjszakai elérhetetlenség nem minősül normál készenlétnek.
 
 ### Rendszerkövetelmények
 
-- Python plugin támogatással rendelkező Domoticz rendszer
+- Python plugin támogatással rendelkező Domoticz rendszer; adatimporthoz ajánlott a 2025.2 vagy újabb verzió
 - Kompatibilis Huawei SUN2000 napelemes inverter
 - Engedélyezett helyi Modbus TCP kommunikáció
 - Helyi hálózati hozzáférés az inverterhez vagy kommunikációs modulhoz
@@ -802,6 +906,8 @@ Az inverter számára statikus DHCP-bérlet vagy állandó helyi IP-cím haszná
 
 ![Huawei Inverter Extended hardverbeállítások](docs/hardware.png)
 
+A képernyőképek korábbi pluginverziót is ábrázolhatnak; az aktuális beállításokat az alábbi táblázat tartalmazza.
+
 | Paraméter | Leírás | Alapérték |
 |---|---|---|
 | Domoticz IP Address | Domoticz szerver IP-címe | 127.0.0.1 |
@@ -809,9 +915,9 @@ Az inverter számára statikus DHCP-bérlet vagy állandó helyi IP-cím haszná
 | Domoticz Username | Opcionális API-felhasználónév | Üres |
 | Domoticz Password | Opcionális API-jelszó | Üres |
 | Inverter IP Address | Az inverter vagy kommunikációs modul IP-címe | Kötelező |
-| Modbus TCP Port | Az inverter Modbus TCP portja | 502 |
+| Modbus TCP Port, Slave ID | Modbus TCP port és Slave ID, vesszővel elválasztva | 502,1 |
 | P1 or additional inverter IDX(s), comma-separated | Külső P1 mérő és további inverterek IDX-azonosítói | Üres |
-| Modbus Slave ID | Az inverter Modbus eszközazonosítója | 1 |
+| Data import / Adatimport | Hiányzó napi termelési előzmények importja induláskor | No / Nem |
 | Update cycle minutes | Frissítési időköz percben | 1 |
 | Logging Level | Naplózási szint | Normal |
 
@@ -821,7 +927,8 @@ A megfelelő Domoticz-eszközök IDX-azonosítóit vesszővel elválasztva kell 
 
 | Példa | Jelentés |
 |---|---|
-| Üres | Huawei inverter, opcionálisan saját Huawei mérővel |
+| Üres | Csak a Huawei inverter, P1 mérő nélkül |
+| 433 | További inverter, P1 mérő nélkül |
 | 376 | Külső P1 okosmérő |
 | 376,433 | P1 mérő és egy további inverter |
 | 376,433,520 | P1 mérő és két további inverter |
@@ -867,9 +974,16 @@ OpenWrt rendszerben:
 
 Frissítés előtt ajánlott biztonsági másolatot készíteni a Domoticz adatbázisáról.
 
+#### Frissítés korábbi pluginverzióról az 1.3.0 verzióra
+
+- Ellenőrizd az új közös Modbus TCP Port, Slave ID mezőt (például 502,1), az adatimportot pedig hagyd Nem állapotban, amíg nincs rá szükség.
+- A külön napi/összesített termelési és a feleslegessé vált mérő/fogyasztási eszközök már nem jönnek létre. A 2, 3, 6, 28–35 és 38–41 Unit értékű régi eszközök frissítéskor megmaradhatnak; csak akkor töröld őket kézzel, ha már nincs rájuk szükség.
+- A Unit 1 eszköz most önszámláló üzemmódot (EnergyMeterMode=1) igényel. A korábban kézzel számlált eszköz nem kerül automatikusan átalakításra; ellenőrizd a számlálási módját az új verzió indítása előtt. Ha újra létrehozod az eszközt, a régi törlésével a hozzá tartozó előzmények is elvesznek. Előtte készíts mentést.
+- Az adatimport opcionális, nem helyettesíti a korábbi termelési eszköz megfelelő átállítását.
+
 ### Támogatott nyelvek
 
-A plugin automatikusan a Domoticz nyelvi beállításai alapján választja ki a megfelelő fordítást.
+A mellékelt nyelvi csomag 17 nyelvet tartalmaz. A plugin a Domoticz nyelvi kódja alapján választja ki a fordítást, az alapértelmezett nyelv az angol. A választható nyelvek a Domoticz nyelvi beállításaitól is függnek.
 
 | Nyelv | Kód |
 |---|---|
@@ -883,12 +997,15 @@ A plugin automatikusan a Domoticz nyelvi beállításai alapján választja ki a
 | Portugál | pt |
 | Lengyel | pl |
 | Cseh | cs |
-| Szlovák | sk |
-| Román | ro |
+| Dán | da |
+| Finn | fi |
+| Japán | ja |
+| Norvég | no |
+| Orosz | ru |
+| Svéd | sv |
+| Kínai | zh |
 
-Amennyiben az adott nyelv nem támogatott, a plugin angol nyelvet használ.
-
-A fordítási fájlok a plugin könyvtárában találhatók.
+A fordítási fájlok a plugin könyvtárában találhatók, `huawei_translate_<kód>.json` néven. Ha a korábbi ZIP csomag cseh fordításának neve `huawei_translate_cz.json`, nevezd át `huawei_translate_cs.json` névre a Domoticz nyelvi kódjának megfelelően. A hiányzó fordítási kulcsok angolul jelennek meg.
 
 ### Okosotthon-integráció
 
@@ -909,13 +1026,13 @@ A plugin monitorozási és adatgyűjtési feladatot lát el. A berendezések aut
 - A teljes energiamérleg meghatározásához kompatibilis hálózati fogyasztásmérő szükséges.
 - Valamennyi figyelembe vett inverternek és a hálózati mérőnek ugyanahhoz az elektromos mérési határhoz kell tartoznia.
 - A saját felhasználási és önellátottsági számítások elsősorban akkumulátor nélküli rendszerekre vonatkoznak.
-- Akkumulátoros rendszereknél a pontos energiamérleghez külön figyelembe kell venni a töltési és kisütési teljesítményt.
+- Aktív akkumulátortöltés és -kisütés esetén a százalékos eszközök nem frissülnek; külön akkumulátoros energiamérleg nincs.
 - A külön mérővel rendelkező áramkörök nem kerülnek automatikusan bele az energiamérlegbe.
 - Az eltérő adatfrissítési időpontok átmeneti számítási eltéréseket okozhatnak.
 - A nem támogatott mérési pontok nulla értéket mutathatnak.
-- Hiányzó opcionális mérőadatok esetén korábbi vagy kezdeti értékek jelenhetnek meg.
-- Az időtúllépési figyelmeztetés hiánya önmagában nem jelenti azt, hogy az opcionális fogyasztásmérőtől friss mérési adat érkezett.
-- Az energiamérő adatforrásának módosítása hatással lehet a kumulált energiaszámlálók előzményeire.
+- P1 nélkül a százalékos eszközök nulla helyettesítő értéket mutatnak; hibás konfigurált külső eszköz esetén megmaradnak a korábbi arányok.
+- Az időtúllépést a Domoticz kezeli; sikeres frissítéskor törlődik. A Timeout hiánya önmagában nem jelent friss százalékos értéket.
+- A külső P1 és további inverterek nem módosítják a Huawei saját termelési számlálóját.
 - A havi és éves termelési adatok pontossága függ a rendelkezésre álló mérési előzményektől.
 - A kompatibilitás az inverter típusától, firmware-verziójától és kommunikációs moduljától függhet.
 
